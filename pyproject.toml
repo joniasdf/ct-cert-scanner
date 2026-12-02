@@ -1,0 +1,63 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ct-cert-scanner"
+version = "0.1.0"
+description = "Look up a domain in Certificate Transparency logs and review each hostname with sslyze."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [{name = "joniasdf"}]
+keywords = ["certificate-transparency", "tls", "sslyze", "crt.sh"]
+classifiers = [
+    "Environment :: Console",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Security",
+]
+dependencies = [
+    "fastapi>=0.115,<1",
+    "jinja2>=3.1,<4",
+    "psycopg[binary]>=3.2,<4",
+    "sslyze>=6.3.1,<7",
+    "uvicorn>=0.32,<1",
+    "weasyprint>=63,<72",
+]
+
+[project.optional-dependencies]
+dev = [
+    "httpx2>=2,<3",
+    "pytest>=8,<9",
+    "ruff>=0.8,<1",
+]
+
+[project.scripts]
+ct-cert-scanner = "ct_cert_scanner.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/joniasdf/ct-cert-scanner"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+ct_cert_scanner = ["web/templates/*.html", "web/static/*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+# CSS and HTML templates are stored as strings; the formatter does not wrap those.
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

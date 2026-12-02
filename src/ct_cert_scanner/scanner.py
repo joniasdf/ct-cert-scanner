@@ -1,0 +1,532 @@
+"""sslyze scans. One host failing DNS or the handshake does not stop the others."""
+
+from __future__ import annotations
+
+import threading
+from collections.abc import Callable
+from typing import Any
+
+from ct_cert_scanner.ciphers import weak_cipher_reason
+from ct_cert_scanner.domain import hostname_matches
+from ct_cert_scanner.formatting import ensure_utc, short
+from ct_cert_scanner.models import (
+    CertificateObservation,
+    CheckObservation,
+    HostObservation,
+    ProgressEvent,
+    ProtocolObservation,
+    ScanOptions,
+)
+
+ProgressFn = Callable[[ProgressEvent], None]
+
+_PROTOCOLS = (
+    ("ssl_2_0_cipher_suites", "SSL 2.0"),
+    ("ssl_3_0_cipher_suites", "SSL 3.0"),
+    ("tls_1_0_cipher_suites", "TLS 1.0"),
+    ("tls_1_1_cipher_suites", "TLS 1.1"),
+    ("tls_1_2_cipher_suites", "TLS 1.2"),
+    ("tls_1_3_cipher_suites", "TLS 1.3"),
+)
+
+
+def scan_hosts(
+    hostnames: list[str],
+    options: ScanOptions,
+    on_progress: ProgressFn | None = None,
+) -> list[HostObservation]:
+    """Scan each hostname on the configured port. Unresolvable names are reported."""
+    progress = on_progress or (lambda _event: None)
+    if not hostnames:
+        return []
+
+    import warnings
+
+    warnings.filterwarnings("ignore", message="Parsed a serial number")
+    warnings.filterwarnings(
+        "ignore",
+        module="sslyze.plugins.certificate_info.trust_stores.trust_store",
+    )
+
+    from sslyze import Scanner, ServerNetworkConfiguration, ServerNetworkLocation, ServerScanRequest
+    from sslyze.errors import ServerHostnameCouldNotBeResolved
+    from sslyze.scanner.scanner_observer import ScannerObserver
+
+    total = len(hostnames)
+    prepared: dict[str, HostObservation] = {}
+    requests: list[Any] = []
+    commands = _scan_commands(options.full)
+    completed = 0
+    lock = threading.Lock()
+
+    def emit(message: str, hostname: str | None, done: int) -> None:
+        progress(
+            ProgressEvent(
+                phase="scan",
+                message=message,
+                completed=done,
+                total=total,
+                hostname=hostname,
+            )
+        )
+
+    for hostname in hostnames:
+        try:
+            location = ServerNetworkLocation(hostname=hostname, port=options.port)
+        except ServerHostnameCouldNotBeResolved:
+            prepared[hostname] = _unreachable(
+                hostname, options.port, "dns_failure", "Name did not resolve"
+            )
+            completed += 1
+            emit(f"{hostname} did not resolve", hostname, completed)
+            continue
+        except Exception as exc:
+            prepared[hostname] = _unreachable(
+                hostname,
+                options.port,
+                "dns_failure",
+                short(str(exc), 240) or "Name could not be resolved",
+            )
+            completed += 1
+            emit(f"{hostname} could not be resolved", hostname, completed)
+            continue
+        network = ServerNetworkConfiguration(
+            tls_server_name_indication=location.hostname,
+            network_timeout=options.network_timeout,
+            network_max_retries=options.network_retries,
+        )
+        requests.append(
+            ServerScanRequest(
+                server_location=location,
+                network_configuration=network,
+                scan_commands=commands,
+            )
+        )
+
+    if not requests:
+        return [prepared[name] for name in hostnames]
+
+    class _Observer(ScannerObserver):
+        def server_connectivity_test_error(
+            self, server_scan_request: Any, connectivity_error: Any
+        ) -> None:
+            host = server_scan_request.server_location.hostname
+            emit(f"Could not connect to {host}", host, completed)
+
+        def server_connectivity_test_completed(
+            self, server_scan_request: Any, connectivity_result: Any
+        ) -> None:
+            host = server_scan_request.server_location.hostname
+            emit(f"Connected to {host}, running TLS checks", host, completed)
+
+        def server_scan_completed(self, server_scan_result: Any) -> None:
+            nonlocal completed
+            with lock:
+                completed += 1
+                done = completed
+            host = server_scan_result.server_location.hostname
+            emit(f"Finished {host}", host, done)
+
+        def all_server_scans_completed(self) -> None:
+            return None
+
+    progress(
+        ProgressEvent(
+            phase="scan",
+            message=f"Scanning {len(requests)} hosts on port {options.port}",
+            completed=completed,
+            total=total,
+        )
+    )
+    scanner = Scanner(
+        per_server_concurrent_connections_limit=options.per_server_connections,
+        concurrent_server_scans_limit=options.concurrency,
+        observers=[_Observer()],
+    )
+    scanner.queue_scans(requests)
+    scanned: dict[str, HostObservation] = {}
+    for result in scanner.get_results():
+        observation = _observation_from_result(result, options.port)
+        scanned[observation.hostname] = observation
+
+    ordered: list[HostObservation] = []
+    for hostname in hostnames:
+        if hostname in scanned:
+            ordered.append(scanned[hostname])
+        elif hostname in prepared:
+            ordered.append(prepared[hostname])
+        else:
+            ordered.append(
+                _unreachable(
+                    hostname, options.port, "connectivity_error", "Scan produced no result"
+                )
+            )
+    return ordered
+
+
+def _scan_commands(full: bool) -> set[Any]:
+    from sslyze import ScanCommand
+
+    commands = {
+        ScanCommand.CERTIFICATE_INFO,
+        ScanCommand.SSL_2_0_CIPHER_SUITES,
+        ScanCommand.SSL_3_0_CIPHER_SUITES,
+        ScanCommand.TLS_1_0_CIPHER_SUITES,
+        ScanCommand.TLS_1_1_CIPHER_SUITES,
+        ScanCommand.TLS_1_2_CIPHER_SUITES,
+        ScanCommand.TLS_1_3_CIPHER_SUITES,
+        ScanCommand.TLS_COMPRESSION,
+        ScanCommand.HEARTBLEED,
+        ScanCommand.ROBOT,
+        ScanCommand.OPENSSL_CCS_INJECTION,
+        ScanCommand.SESSION_RENEGOTIATION,
+        ScanCommand.HTTP_HEADERS,
+        ScanCommand.TLS_FALLBACK_SCSV,
+        ScanCommand.TLS_EXTENDED_MASTER_SECRET,
+        ScanCommand.TLS_1_3_EARLY_DATA,
+    }
+    if full:
+        commands.add(ScanCommand.SESSION_RESUMPTION)
+        commands.add(ScanCommand.ELLIPTIC_CURVES)
+    return commands
+
+
+def _unreachable(hostname: str, port: int, status: str, error: str) -> HostObservation:
+    return HostObservation(hostname=hostname, port=port, status=status, error=error)
+
+
+def _observation_from_result(result: Any, port: int) -> HostObservation:
+    location = result.server_location
+    hostname = location.hostname
+    ip_address = getattr(location, "ip_address", None)
+    status_value = getattr(getattr(result, "scan_status", None), "value", "")
+    if status_value != "COMPLETED" or result.scan_result is None:
+        return HostObservation(
+            hostname=hostname,
+            port=port,
+            status="connectivity_error",
+            error=_trace_message(getattr(result, "connectivity_error_trace", None)),
+            ip_address=ip_address,
+        )
+    try:
+        return _parse_scan(hostname, port, ip_address, result.scan_result)
+    except Exception as exc:
+        return HostObservation(
+            hostname=hostname,
+            port=port,
+            status="connectivity_error",
+            error=f"Could not read the scan result ({short(str(exc), 200)})",
+            ip_address=ip_address,
+        )
+
+
+def _parse_scan(
+    hostname: str, port: int, ip_address: str | None, scan_result: Any
+) -> HostObservation:
+    errors: list[str] = []
+    protocols: list[ProtocolObservation] = []
+    for field, label in _PROTOCOLS:
+        outcome, error = _command_result(scan_result, field)
+        if error:
+            errors.append(f"{label}: {error}")
+            protocols.append(ProtocolObservation(version=label, supported=None, error=error))
+            continue
+        if outcome is None:
+            continue
+        suites: list[str] = []
+        weak: list[str] = []
+        for accepted in outcome.accepted_cipher_suites:
+            suite = accepted.cipher_suite
+            suites.append(suite.name)
+            reason = weak_cipher_reason(
+                suite.name,
+                openssl_name=getattr(suite, "openssl_name", ""),
+                key_size=getattr(suite, "key_size", None),
+                is_anonymous=bool(getattr(suite, "is_anonymous", False)),
+            )
+            if reason:
+                weak.append(f"{suite.name} ({reason})")
+        protocols.append(
+            ProtocolObservation(
+                version=label,
+                supported=bool(outcome.accepted_cipher_suites),
+                suites=suites,
+                weak=weak,
+            )
+        )
+
+    certificate, cert_error = _certificate(hostname, scan_result)
+    if cert_error:
+        errors.append(cert_error)
+    checks, check_errors = _checks(scan_result)
+    errors.extend(check_errors)
+    return HostObservation(
+        hostname=hostname,
+        port=port,
+        status="scanned",
+        ip_address=ip_address,
+        certificate=certificate,
+        protocols=protocols,
+        checks=checks,
+        command_errors=errors,
+    )
+
+
+def _certificate(
+    hostname: str, scan_result: Any
+) -> tuple[CertificateObservation | None, str | None]:
+    outcome, error = _command_result(scan_result, "certificate_info")
+    if error:
+        return None, f"Certificate info: {error}"
+    if outcome is None:
+        return None, None
+    deployments = list(outcome.certificate_deployments or [])
+    if not deployments:
+        return None, "Certificate info: the server sent no certificate"
+    deployment = deployments[0]
+    chain = list(deployment.received_certificate_chain or [])
+    if not chain:
+        return None, "Certificate info: empty certificate chain"
+    leaf = chain[0]
+    dns_names = _leaf_names(leaf)
+    trusted_stores: list[str] = []
+    validation_error = None
+    for path in deployment.path_validation_results or []:
+        store = getattr(getattr(path, "trust_store", None), "name", "trust store")
+        if getattr(path, "was_validation_successful", False):
+            trusted_stores.append(str(store))
+        elif validation_error is None and getattr(path, "validation_error", None):
+            validation_error = short(f"{store}: {path.validation_error}", 240)
+    return (
+        CertificateObservation(
+            subject=leaf.subject.rfc4514_string(),
+            common_name=_common_name(leaf),
+            issuer=leaf.issuer.rfc4514_string(),
+            serial=format(leaf.serial_number, "x"),
+            not_before=_cert_date(leaf, "not_valid_before"),
+            not_after=_cert_date(leaf, "not_valid_after"),
+            dns_names=dns_names,
+            key=_key_label(leaf),
+            signature_algorithm=_signature(leaf),
+            hostname_match=hostname_matches(hostname, dns_names),
+            trusted=bool(trusted_stores),
+            trust_stores=trusted_stores,
+            validation_error=None if trusted_stores else validation_error,
+            sha1_in_chain=getattr(deployment, "verified_chain_has_sha1_signature", None),
+            legacy_symantec=getattr(deployment, "verified_chain_has_legacy_symantec_anchor", None),
+            chain_order_valid=getattr(deployment, "received_chain_has_valid_order", None),
+            sct_count=getattr(
+                deployment, "leaf_certificate_signed_certificate_timestamps_count", None
+            ),
+            ocsp_stapled=getattr(deployment, "ocsp_response", None) is not None,
+            ev=bool(getattr(deployment, "leaf_certificate_is_ev", False)),
+            must_staple=bool(
+                getattr(deployment, "leaf_certificate_has_must_staple_extension", False)
+            ),
+        ),
+        None,
+    )
+
+
+def _checks(scan_result: Any) -> tuple[CheckObservation, list[str]]:
+    errors: list[str] = []
+    checks = CheckObservation()
+
+    heartbleed, error = _command_result(scan_result, "heartbleed")
+    if error:
+        errors.append(f"Heartbleed: {error}")
+    elif heartbleed is not None:
+        checks.heartbleed = bool(heartbleed.is_vulnerable_to_heartbleed)
+
+    robot, error = _command_result(scan_result, "robot")
+    if error:
+        errors.append(f"ROBOT: {error}")
+    elif robot is not None:
+        raw = getattr(robot, "robot_result", None)
+        checks.robot = getattr(raw, "value", None) or (str(raw) if raw is not None else None)
+
+    ccs, error = _command_result(scan_result, "openssl_ccs_injection")
+    if error:
+        errors.append(f"CCS injection: {error}")
+    elif ccs is not None:
+        checks.ccs_injection = bool(ccs.is_vulnerable_to_ccs_injection)
+
+    compression, error = _command_result(scan_result, "tls_compression")
+    if error:
+        errors.append(f"TLS compression: {error}")
+    elif compression is not None:
+        checks.compression = bool(compression.supports_compression)
+
+    renegotiation, error = _command_result(scan_result, "session_renegotiation")
+    if error:
+        errors.append(f"Renegotiation: {error}")
+    elif renegotiation is not None:
+        checks.secure_renegotiation = bool(renegotiation.supports_secure_renegotiation)
+        checks.client_renegotiation_dos = bool(
+            renegotiation.is_vulnerable_to_client_renegotiation_dos
+        )
+
+    fallback, error = _command_result(scan_result, "tls_fallback_scsv")
+    if error:
+        errors.append(f"Fallback SCSV: {error}")
+    elif fallback is not None:
+        checks.fallback_scsv = bool(fallback.supports_fallback_scsv)
+
+    ems, error = _command_result(scan_result, "tls_extended_master_secret")
+    if error:
+        errors.append(f"Extended master secret: {error}")
+    elif ems is not None:
+        checks.ems = bool(ems.supports_ems_extension)
+
+    early, error = _command_result(scan_result, "tls_1_3_early_data")
+    if error:
+        errors.append(f"TLS 1.3 early data: {error}")
+    elif early is not None:
+        checks.early_data = bool(early.supports_early_data)
+
+    headers, error = _command_result(scan_result, "http_headers")
+    if error:
+        errors.append(f"HTTP headers: {error}")
+    elif headers is not None:
+        if getattr(headers, "http_error_trace", None) is not None:
+            checks.http_error = _trace_message(headers.http_error_trace)
+            checks.hsts_present = None
+        else:
+            hsts = getattr(headers, "strict_transport_security_header", None)
+            checks.hsts_present = hsts is not None
+            if hsts is not None:
+                checks.hsts_max_age = getattr(hsts, "max_age", None)
+                checks.hsts_include_subdomains = bool(getattr(hsts, "include_subdomains", False))
+                checks.hsts_preload = bool(getattr(hsts, "preload", False))
+
+    curves, error = _command_result(scan_result, "elliptic_curves")
+    if error:
+        errors.append(f"Elliptic curves: {error}")
+    elif curves is not None and getattr(curves, "supported_curves", None):
+        checks.curves = [getattr(curve, "name", str(curve)) for curve in curves.supported_curves]
+
+    resumption, error = _command_result(scan_result, "session_resumption")
+    if error:
+        errors.append(f"Session resumption: {error}")
+    elif resumption is not None:
+        session_ids = _enum_text(getattr(resumption, "session_id_resumption_result", None))
+        tickets = _enum_text(getattr(resumption, "tls_ticket_resumption_result", None))
+        checks.session_resumption = f"session ids {session_ids}; tickets {tickets}"
+
+    return checks, errors
+
+
+def _command_result(scan_result: Any, field: str) -> tuple[Any, str | None]:
+    attempt = getattr(scan_result, field, None)
+    if attempt is None:
+        return None, None
+    status = getattr(getattr(attempt, "status", None), "value", "")
+    if status == "COMPLETED":
+        return attempt.result, None
+    if status in {"", "NOT_SCHEDULED"}:
+        return None, None
+    reason = getattr(getattr(attempt, "error_reason", None), "value", "") or "failed"
+    detail = _trace_message(getattr(attempt, "error_trace", None))
+    if detail and detail != "connection failed":
+        return None, f"{reason}: {detail}"
+    return None, reason
+
+
+def _leaf_names(leaf: Any) -> list[str]:
+    from cryptography import x509
+    from cryptography.x509.oid import ExtensionOID, NameOID
+
+    names: list[str] = []
+    try:
+        for attribute in leaf.subject.get_attributes_for_oid(NameOID.COMMON_NAME):
+            if attribute.value:
+                names.append(str(attribute.value))
+    except Exception:
+        pass
+    try:
+        extension = leaf.extensions.get_extension_for_oid(ExtensionOID.SUBJECT_ALTERNATIVE_NAME)
+        names.extend(extension.value.get_values_for_type(x509.DNSName))
+    except x509.ExtensionNotFound:
+        pass
+    except Exception:
+        pass
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for name in names:
+        key = name.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(name)
+    return deduped
+
+
+def _common_name(leaf: Any) -> str:
+    from cryptography.x509.oid import NameOID
+
+    try:
+        attributes = leaf.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+    except Exception:
+        return ""
+    if not attributes:
+        return ""
+    return str(attributes[0].value)
+
+
+def _cert_date(leaf: Any, which: str) -> Any:
+    utc_name = which + "_utc"
+    value = getattr(leaf, utc_name, None)
+    if value is None:
+        value = getattr(leaf, which)
+    return ensure_utc(value)
+
+
+def _key_label(leaf: Any) -> str:
+    from cryptography.hazmat.primitives.asymmetric import dsa, ec, ed448, ed25519, rsa
+
+    key = leaf.public_key()
+    if isinstance(key, rsa.RSAPublicKey):
+        return f"RSA {key.key_size}"
+    if isinstance(key, ec.EllipticCurvePublicKey):
+        return f"EC {key.key_size} {key.curve.name}"
+    if isinstance(key, dsa.DSAPublicKey):
+        return f"DSA {key.key_size}"
+    if isinstance(key, ed25519.Ed25519PublicKey):
+        return "Ed25519"
+    if isinstance(key, ed448.Ed448PublicKey):
+        return "Ed448"
+    return key.__class__.__name__
+
+
+def _signature(leaf: Any) -> str:
+    algorithm = getattr(leaf, "signature_hash_algorithm", None)
+    if algorithm is not None and getattr(algorithm, "name", None):
+        return str(algorithm.name)
+    oid = getattr(leaf, "signature_algorithm_oid", None)
+    return str(getattr(oid, "dotted_string", oid or "unknown"))
+
+
+def _enum_text(value: Any) -> str:
+    if value is None:
+        return "unknown"
+    raw = getattr(value, "value", None) or getattr(value, "name", None) or str(value)
+    return str(raw).replace("_", " ").lower()
+
+
+def _trace_message(trace: Any) -> str:
+    if trace is None:
+        return "connection failed"
+    formatter = getattr(trace, "format", None)
+    lines: list[str] = []
+    if callable(formatter):
+        try:
+            lines = [line.strip() for line in formatter() if str(line).strip()]
+        except Exception:
+            lines = []
+    if not lines:
+        text = str(trace).strip()
+        return short(text, 240) or "connection failed"
+    last = lines[-1]
+    if ": " in last:
+        last = last.split(": ", 1)[1]
+    return short(last, 240) or "connection failed"

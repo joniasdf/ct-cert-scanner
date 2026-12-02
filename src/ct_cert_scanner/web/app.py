@@ -1,0 +1,199 @@
+"""FastAPI UI: start a scan, watch it, and download the report."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from pydantic import BaseModel, Field
+
+from ct_cert_scanner.domain import DomainError, normalize_domain
+from ct_cert_scanner.models import ScanOptions, validate_options
+from ct_cert_scanner.pdf import PdfError, render_pdf_bytes
+from ct_cert_scanner.report_html import render_html
+from ct_cert_scanner.report_markdown import render_markdown
+from ct_cert_scanner.web.jobs import Job, JobStore, TooManyScans, job_public
+
+_ROOT = Path(__file__).resolve().parent
+_TEMPLATES = Jinja2Templates(directory=str(_ROOT / "templates"))
+
+
+class ScanIn(BaseModel):
+    domain: str = Field(min_length=1, max_length=253)
+    port: int = 443
+    max_hosts: int = 25
+    ct_timeout: float = 45
+    ct_retries: int = 4
+    ct_limit: int = 2000
+    exclude_expired: bool = False
+    postgres_fallback: bool = True
+    certspotter_fallback: bool = True
+    concurrency: int = 6
+    per_server_connections: int = 4
+    network_timeout: int = 8
+    network_retries: int = 2
+    full: bool = False
+    ct_only: bool = False
+    expiry_days: int = 30
+
+
+def create_app(runner=None) -> FastAPI:
+    app = FastAPI(title="ct-cert-scanner", docs_url=None, redoc_url=None)
+    app.state.jobs = JobStore(runner=runner)
+    app.mount("/static", StaticFiles(directory=str(_ROOT / "static")), name="static")
+
+    @app.get("/", response_class=HTMLResponse)
+    def home(request: Request) -> HTMLResponse:
+        return _TEMPLATES.TemplateResponse(request, "home.html", {"request": request})
+
+    @app.get("/scans/{scan_id}", response_class=HTMLResponse)
+    def scan_page(request: Request, scan_id: str) -> HTMLResponse:
+        job = _job_or_404(request, scan_id)
+        return _TEMPLATES.TemplateResponse(
+            request,
+            "scan.html",
+            {
+                "request": request,
+                "scan_id": job.id,
+                "domain": job.options.get("domain", ""),
+            },
+        )
+
+    @app.post("/api/scans")
+    def start_scan(payload: ScanIn, request: Request) -> dict:
+        try:
+            options = validate_options(
+                ScanOptions(
+                    domain=normalize_domain(payload.domain),
+                    port=payload.port,
+                    max_hosts=payload.max_hosts,
+                    ct_timeout=payload.ct_timeout,
+                    ct_retries=payload.ct_retries,
+                    ct_limit=payload.ct_limit,
+                    exclude_expired=payload.exclude_expired,
+                    postgres_fallback=payload.postgres_fallback,
+                    certspotter_fallback=payload.certspotter_fallback,
+                    concurrency=payload.concurrency,
+                    per_server_connections=payload.per_server_connections,
+                    network_timeout=payload.network_timeout,
+                    network_retries=payload.network_retries,
+                    full=payload.full,
+                    ct_only=payload.ct_only,
+                    expiry_days=payload.expiry_days,
+                )
+            )
+        except DomainError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        try:
+            job = request.app.state.jobs.start(options)
+        except TooManyScans as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"id": job.id, "url": f"/scans/{job.id}"}
+
+    @app.get("/api/scans/{scan_id}")
+    def scan_state(scan_id: str, request: Request) -> dict:
+        return job_public(_job_or_404(request, scan_id))
+
+    @app.get("/api/scans/{scan_id}/events")
+    async def scan_events(scan_id: str, request: Request) -> StreamingResponse:
+        _job_or_404(request, scan_id)
+
+        async def generate():
+            index = 0
+            while True:
+                if await request.is_disconnected():
+                    break
+                job = request.app.state.jobs.get(scan_id)
+                if job is None:
+                    yield _frame({"phase": "error", "message": "Scan not found"})
+                    break
+                for event in job.events[index:]:
+                    yield _frame(event)
+                index = len(job.events)
+                if job.status in {"done", "error"}:
+                    yield _frame({"phase": "eof", "message": job.status, "error": job.error})
+                    break
+                await asyncio.sleep(0.4)
+
+        return StreamingResponse(
+            generate(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.get("/api/scans/{scan_id}/report")
+    def scan_report(scan_id: str, request: Request) -> dict:
+        job = _finished(request, scan_id)
+        assert job.report is not None
+        return job.report
+
+    @app.get("/api/scans/{scan_id}/export.json")
+    def export_json(scan_id: str, request: Request) -> Response:
+        job = _finished(request, scan_id)
+        body = json.dumps(job.report, indent=2).encode("utf-8")
+        return _download(body, "application/json", f"{_safe_name(job)}-tls-review.json")
+
+    @app.get("/api/scans/{scan_id}/export.md")
+    def export_md(scan_id: str, request: Request) -> Response:
+        job = _finished(request, scan_id)
+        assert job.assessment is not None
+        body = render_markdown(job.assessment).encode("utf-8")
+        return _download(body, "text/markdown; charset=utf-8", f"{_safe_name(job)}-tls-review.md")
+
+    @app.get("/api/scans/{scan_id}/export.html")
+    def export_html(scan_id: str, request: Request) -> Response:
+        job = _finished(request, scan_id)
+        assert job.assessment is not None
+        body = render_html(job.assessment).encode("utf-8")
+        return _download(body, "text/html; charset=utf-8", f"{_safe_name(job)}-tls-review.html")
+
+    @app.get("/api/scans/{scan_id}/export.pdf")
+    def export_pdf(scan_id: str, request: Request) -> Response:
+        job = _finished(request, scan_id)
+        assert job.assessment is not None
+        try:
+            body = render_pdf_bytes(job.assessment)
+        except PdfError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        return _download(body, "application/pdf", f"{_safe_name(job)}-tls-review.pdf")
+
+    return app
+
+
+def _job_or_404(request: Request, scan_id: str) -> Job:
+    job = request.app.state.jobs.get(scan_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Scan not found")
+    return job
+
+
+def _finished(request: Request, scan_id: str) -> Job:
+    job = _job_or_404(request, scan_id)
+    if job.status == "error":
+        raise HTTPException(status_code=409, detail=job.error or "Scan failed")
+    if job.status != "done" or job.assessment is None or job.report is None:
+        raise HTTPException(status_code=409, detail="Scan is still running")
+    return job
+
+
+def _safe_name(job: Job) -> str:
+    domain = str(job.options.get("domain") or "report")
+    cleaned = "".join(char if char.isalnum() or char in ".-" else "-" for char in domain)
+    return cleaned.strip(".-") or "report"
+
+
+def _download(body: bytes, media_type: str, filename: str) -> Response:
+    return Response(
+        content=body,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+def _frame(payload: dict) -> str:
+    return f"data: {json.dumps(payload)}\n\n"

@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block title %}ct-cert-scanner{% endblock %}
+{% block content %}
+<section class="hero">
+  <p class="kicker">Certificate transparency, then TLS</p>
+  <h1>Every name on a certificate, then the handshake behind it.</h1>
+  <p class="lede">
+    Enter a domain. The scanner reads Certificate Transparency logs, keeps the
+    hostnames covered by those certificates, and reviews each one that answers
+    on TLS.
+  </p>
+  <form id="scan-form" class="scan-form" autocomplete="off">
+    <label class="domain-label" for="domain">Domain</label>
+    <input id="domain" name="domain" type="text" required placeholder="example.com" spellcheck="false" autofocus>
+    <button class="primary" type="submit">Scan domain</button>
+    <p id="form-error" class="form-error" role="alert" hidden></p>
+    <details class="advanced">
+      <summary>Options</summary>
+      <div class="options">
+        <label>Port <input name="port" type="number" min="1" max="65535" value="443"></label>
+        <label>Max hosts <input name="max_hosts" type="number" min="1" max="200" value="25"></label>
+        <label>Expiry window (days) <input name="expiry_days" type="number" min="1" max="365" value="30"></label>
+        <label>CT timeout (s) <input name="ct_timeout" type="number" min="5" max="180" value="45"></label>
+        <label>CT retries <input name="ct_retries" type="number" min="1" max="6" value="4"></label>
+        <label>CT certificate cap <input name="ct_limit" type="number" min="1" max="5000" value="2000"></label>
+        <label>Host concurrency <input name="concurrency" type="number" min="1" max="20" value="6"></label>
+        <label>Connections per host <input name="per_server_connections" type="number" min="1" max="10" value="4"></label>
+        <label>TLS timeout (s) <input name="network_timeout" type="number" min="2" max="60" value="8"></label>
+        <label>TLS retries <input name="network_retries" type="number" min="0" max="5" value="2"></label>
+        <label class="check"><input name="exclude_expired" type="checkbox"> Skip expired certificates</label>
+        <label class="check"><input name="ct_only" type="checkbox"> Certificates only, no TLS scans</label>
+        <label class="check"><input name="full" type="checkbox"> Also test resumption and curves</label>
+        <label class="check"><input name="postgres_fallback" type="checkbox" checked> crt.sh Postgres fallback</label>
+        <label class="check"><input name="certspotter_fallback" type="checkbox" checked> Cert Spotter fallback</label>
+      </div>
+    </details>
+  </form>
+</section>
+<section class="steps">
+  <article>
+    <h2>1. Logs</h2>
+    <p>crt.sh is queried for the domain and for <code>%.<span class="domain-hint">domain</span></code>, with retries. If the JSON API fails, the public Postgres database is used, then Cert Spotter.</p>
+  </article>
+  <article>
+    <h2>2. Names</h2>
+    <p>Common names and subject alternative names are deduplicated. Wildcards are listed and the base name is scanned instead. Hosts that do not resolve are reported, not fatal.</p>
+  </article>
+  <article>
+    <h2>3. TLS</h2>
+    <p>sslyze checks the chain, expiry, hostname, protocol versions, weak ciphers, Heartbleed, ROBOT, CCS injection, compression, renegotiation, and HSTS.</p>
+  </article>
+</section>
+{% endblock %}

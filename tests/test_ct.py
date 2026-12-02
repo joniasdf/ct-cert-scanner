@@ -149,6 +149,64 @@ def test_lookup_uses_postgres_when_json_fails():
     assert len(found.certificates) == 1
 
 
+def test_empty_json_tries_the_next_source():
+    def urlopen(_request, timeout):
+        return _Body(b"[]")
+
+    def postgres(_domain, **_kwargs):
+        return [_row()]
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("certspotter should not run after postgres returns rows")
+
+    found = lookup_certificates(
+        "example.com",
+        retries=1,
+        urlopen=urlopen,
+        sleep=lambda _seconds: None,
+        postgres_query=postgres,
+        certspotter_fetch=forbidden,
+    )
+    assert found.source == "crt.sh Postgres"
+    assert len(found.certificates) == 1
+
+
+def test_empty_postgres_after_json_failure_uses_certspotter():
+    def urlopen(_request, timeout):
+        raise urllib.error.URLError("down")
+
+    def postgres(_domain, **_kwargs):
+        return []
+
+    def spotter(_domain, **_kwargs):
+        return [
+            {
+                "id": "cs1",
+                "dns_names": ["rapanen.fi", "www.rapanen.fi"],
+                "not_before": "2026-01-01T00:00:00Z",
+                "not_after": "2026-06-01T00:00:00Z",
+                "issuer": {"name": "CN=R3"},
+            }
+        ]
+
+    found = lookup_certificates(
+        "rapanen.fi",
+        retries=1,
+        urlopen=urlopen,
+        sleep=lambda _seconds: None,
+        postgres_query=postgres,
+        certspotter_fetch=spotter,
+    )
+    assert found.source == "Cert Spotter"
+    assert {name for cert in found.certificates for name in cert.names} >= {
+        "rapanen.fi",
+        "www.rapanen.fi",
+    }
+    assert any("no rows" in note for note in found.notes) or any(
+        "no rows" in failure for failure in " ".join(found.notes).split(";")
+    )
+
+
 def test_lookup_uses_certspotter_last():
     def urlopen(_request, timeout):
         raise urllib.error.URLError("down")

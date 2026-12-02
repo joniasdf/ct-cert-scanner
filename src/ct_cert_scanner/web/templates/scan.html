@@ -1,6 +1,14 @@
 {% extends "base.html" %}
 {% block title %}{{ domain }} · ct-cert-scanner{% endblock %}
 {% block content %}
+{% if missing %}
+<section class="panel">
+  <p class="kicker">Scan</p>
+  <h1>This scan is not on this server</h1>
+  <p class="lede">It may have been deleted, or this page was opened on a server that does not have it. Start a new scan from the home page.</p>
+  <p><a class="primary" href="{{ base_path }}/">New scan</a></p>
+</section>
+{% else %}
 <div id="scan-app" data-scan-id="{{ scan_id }}" data-domain="{{ domain }}">
   <section id="progress-panel" class="panel">
     <div class="progress-head">
@@ -19,4 +27,5 @@
   <p id="scan-error" class="banner" role="alert" hidden></p>
   <section id="report" hidden></section>
 </div>
+{% endif %}
 {% endblock %}

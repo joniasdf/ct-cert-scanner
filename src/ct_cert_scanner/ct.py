@@ -352,10 +352,15 @@ def lookup_certificates(
             truncated=truncated,
         )
 
+    # No rows. A failed request and a literal empty body are the same kind of
+    # miss: crt.sh often answers [] when it is too busy to search.
+    if not failures:
+        failures.append("crt.sh JSON: no rows")
     if postgres_fallback:
         progress(
             ProgressEvent(
-                phase="ct", message="crt.sh JSON failed. Trying the crt.sh Postgres database."
+                phase="ct",
+                message="crt.sh JSON did not return certificates. Trying the Postgres database.",
             )
         )
         try:
@@ -366,21 +371,35 @@ def lookup_certificates(
                 exclude_expired=exclude_expired,
                 timeout=timeout,
             )
-            certificates, truncated = parse_certificate_rows(pg_rows, domain=domain, limit=limit)
-            notes.append("crt.sh JSON failed (" + "; ".join(failures) + ").")
-            notes.append(f"Used the crt.sh Postgres fallback ({len(pg_rows)} rows).")
-            progress(
-                ProgressEvent(
-                    phase="ct",
-                    message=f"Kept {len(certificates)} certificates from crt.sh Postgres",
+            # An empty answer after the JSON API failed is not evidence that the
+            # domain has no certificates. The query can return nothing when the
+            # database is overloaded. Try the next source.
+            if not pg_rows:
+                failures.append("crt.sh Postgres: no rows")
+                progress(
+                    ProgressEvent(
+                        phase="ct",
+                        message="crt.sh Postgres returned no rows. Trying the next source.",
+                    )
                 )
-            )
-            return CtLookup(
-                source="crt.sh Postgres",
-                certificates=certificates,
-                notes=notes,
-                truncated=truncated,
-            )
+            else:
+                certificates, truncated = parse_certificate_rows(
+                    pg_rows, domain=domain, limit=limit
+                )
+                notes.append("crt.sh JSON failed (" + "; ".join(failures) + ").")
+                notes.append(f"Used the crt.sh Postgres fallback ({len(pg_rows)} rows).")
+                progress(
+                    ProgressEvent(
+                        phase="ct",
+                        message=f"Kept {len(certificates)} certificates from crt.sh Postgres",
+                    )
+                )
+                return CtLookup(
+                    source="crt.sh Postgres",
+                    certificates=certificates,
+                    notes=notes,
+                    truncated=truncated,
+                )
         except (CtSourceError, OSError, RuntimeError) as exc:
             failures.append(f"crt.sh Postgres: {_brief_error(exc)}")
 

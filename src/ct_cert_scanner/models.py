@@ -6,7 +6,14 @@ from dataclasses import asdict, dataclass, field, is_dataclass
 from datetime import datetime
 from typing import Any
 
-from ct_cert_scanner.formatting import attention, days_remaining, isoformat, validity
+from ct_cert_scanner.formatting import (
+    attention,
+    days_remaining,
+    isoformat,
+    parse_timestamp,
+    utcnow,
+    validity,
+)
 
 
 def _jsonable(value: Any) -> Any:
@@ -410,3 +417,66 @@ class Assessment:
             "hosts": [host.to_dict() for host in self.hosts],
             "certificates": self.certificate_views(),
         }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> Assessment:
+        """Rebuild an assessment from the JSON report stored with a scan."""
+        certificates = [
+            CertificateRecord(
+                cert_id=item.get("cert_id"),
+                common_name=item.get("common_name") or "",
+                issuer_name=item.get("issuer_name") or item.get("issuer_cn") or "",
+                serial_number=item.get("serial_number") or "",
+                not_before=parse_timestamp(item.get("not_before")),
+                not_after=parse_timestamp(item.get("not_after")),
+                names=list(item.get("names") or []),
+            )
+            for item in data.get("certificates") or []
+        ]
+        hosts = [
+            HostReport(
+                hostname=item.get("hostname") or "",
+                port=int(item.get("port") or 443),
+                status=item.get("status") or "scanned",
+                grade=item.get("grade") or "N/A",
+                error=item.get("error"),
+                ip_address=item.get("ip_address"),
+                findings=[
+                    Finding(
+                        severity=finding.get("severity") or "info",
+                        code=finding.get("code") or "",
+                        title=finding.get("title") or "",
+                        detail=finding.get("detail") or "",
+                    )
+                    for finding in item.get("findings") or []
+                ],
+                certificate=item.get("certificate"),
+                protocols=list(item.get("protocols") or []),
+                checks=dict(item.get("checks") or {}),
+                command_errors=list(item.get("command_errors") or []),
+            )
+            for item in data.get("hosts") or []
+        ]
+        names = [
+            NameNote(
+                name=item.get("name") or "",
+                kind=item.get("kind") or "ignored",
+                detail=item.get("detail") or "",
+            )
+            for item in data.get("names") or []
+        ]
+        started = parse_timestamp(data.get("started_at")) or utcnow()
+        finished = parse_timestamp(data.get("finished_at")) or started
+        return cls(
+            domain=data.get("domain") or "",
+            started_at=started,
+            finished_at=finished,
+            ct_source=data.get("ct_source") or "",
+            ct_notes=list(data.get("ct_notes") or []),
+            certificates=certificates,
+            names=names,
+            hosts=hosts,
+            expiry_days=int(data.get("expiry_days") or 30),
+            options=dict(data.get("options") or {}),
+            ct_truncated=bool(data.get("ct_truncated")),
+        )

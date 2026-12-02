@@ -18,7 +18,7 @@ from ct_cert_scanner.pdf import PdfError, render_pdf_bytes
 from ct_cert_scanner.report_html import render_html
 from ct_cert_scanner.report_markdown import render_markdown
 from ct_cert_scanner.web.basepath import BasePathMiddleware, configured_base_path, join_base
-from ct_cert_scanner.web.jobs import Job, JobStore, TooManyScans, job_public
+from ct_cert_scanner.web.jobs import Job, JobStore, TooManyScans, default_data_dir, job_public
 
 _ROOT = Path(__file__).resolve().parent
 _TEMPLATES = Jinja2Templates(directory=str(_ROOT / "templates"))
@@ -43,16 +43,19 @@ class ScanIn(BaseModel):
     expiry_days: int = 30
 
 
-def create_app(runner=None, base_path: str | None = None):
+def create_app(runner=None, base_path: str | None = None, data_dir=None):
     """Build the UI.
 
     ``base_path=None`` reads ``CT_CERT_SCANNER_BASE_PATH``. Pass ``""`` to force
     the site root even when that variable is set. The returned app accepts the
     prefix both when a proxy strips it and when the prefix is still on the path.
+
+    ``data_dir`` is where finished scans are stored. ``None`` uses
+    ``CT_CERT_SCANNER_DATA_DIR`` or ``~/.local/share/ct-cert-scanner``.
     """
     configured = configured_base_path(base_path)
     app = FastAPI(title="ct-cert-scanner", docs_url=None, redoc_url=None)
-    app.state.jobs = JobStore(runner=runner)
+    app.state.jobs = JobStore(runner=runner, data_dir=data_dir or default_data_dir())
     app.state.base_path = configured
     app.mount("/static", StaticFiles(directory=str(_ROOT / "static")), name="static")
 
@@ -62,10 +65,13 @@ def create_app(runner=None, base_path: str | None = None):
 
     @app.get("/scans/{scan_id}", response_class=HTMLResponse)
     def scan_page(request: Request, scan_id: str) -> HTMLResponse:
-        job = _job_or_404(request, scan_id)
+        job = request.app.state.jobs.get(scan_id)
+        if job is None:
+            return _page(request, "scan.html", missing=True, scan_id=scan_id, domain="")
         return _page(
             request,
             "scan.html",
+            missing=False,
             scan_id=job.id,
             domain=job.options.get("domain", ""),
         )
@@ -116,7 +122,9 @@ def create_app(runner=None, base_path: str | None = None):
                     break
                 job = request.app.state.jobs.get(scan_id)
                 if job is None:
-                    yield _frame({"phase": "error", "message": "Scan not found"})
+                    missing = "This scan is not on this server."
+                    yield _frame({"phase": "error", "message": missing})
+                    yield _frame({"phase": "eof", "message": "error", "error": missing})
                     break
                 for event in job.events[index:]:
                     yield _frame(event)
@@ -129,7 +137,7 @@ def create_app(runner=None, base_path: str | None = None):
         return StreamingResponse(
             generate(),
             media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
         )
 
     @app.get("/api/scans/{scan_id}/report")
@@ -184,7 +192,7 @@ def _page(request: Request, template: str, **extra) -> HTMLResponse:
 def _job_or_404(request: Request, scan_id: str) -> Job:
     job = request.app.state.jobs.get(scan_id)
     if job is None:
-        raise HTTPException(status_code=404, detail="Scan not found")
+        raise HTTPException(status_code=404, detail="This scan is not on this server.")
     return job
 
 

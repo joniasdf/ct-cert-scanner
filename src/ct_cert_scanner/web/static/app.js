@@ -96,62 +96,87 @@ function bootScan() {
 }
 
 async function load(state) {
-  const job = await fetchJson(withBase(`/api/scans/${state.id}`));
-  if (job.status === "done") {
-    paintLog(job.events || []);
-    await showReport(state);
-    return;
+  try {
+    const job = await fetchJson(withBase(`/api/scans/${state.id}`));
+    if (job.status === "done") {
+      paintLog(job.events || []);
+      await showReport(state);
+      return;
+    }
+    if (job.status === "error") {
+      paintLog(job.events || []);
+      fail(job.error || "Scan failed.");
+      return;
+    }
+    subscribe(state);
+  } catch (exc) {
+    fail(exc.message || "This scan is not on this server.");
   }
-  if (job.status === "error") {
-    paintLog(job.events || []);
-    fail(job.error || "Scan failed.");
-    return;
-  }
-  subscribe(state);
 }
 
 function subscribe(state) {
   let source;
+  let closed = false;
   try {
     source = new EventSource(withBase(`/api/scans/${state.id}/events`));
   } catch (_exc) {
     poll(state);
     return;
   }
-  source.onmessage = (message) => {
-    const event = JSON.parse(message.data);
+  source.onmessage = async (message) => {
+    let event;
+    try {
+      event = JSON.parse(message.data);
+    } catch (_exc) {
+      return;
+    }
     if (event.phase === "eof") {
+      closed = true;
       source.close();
-      if (event.message === "error") fail(event.error || "Scan failed.");
-      else showReport(state);
+      if (event.message === "error") {
+        fail(event.error || "Scan failed.");
+        return;
+      }
+      try {
+        await showReport(state);
+      } catch (exc) {
+        fail(exc.message || "Could not load the report.");
+      }
       return;
     }
     appendLog(event);
     updateBar(event);
   };
   source.onerror = () => {
+    if (closed) return;
+    closed = true;
     source.close();
     poll(state);
   };
 }
 
 async function poll(state) {
-  const job = await fetchJson(withBase(`/api/scans/${state.id}`));
-  paintLog(job.events || []);
-  const last = (job.events || []).at(-1);
-  if (last) updateBar(last);
-  if (job.status === "done") {
-    await showReport(state);
-    return;
+  try {
+    const job = await fetchJson(withBase(`/api/scans/${state.id}`));
+    paintLog(job.events || []);
+    const last = (job.events || []).at(-1);
+    if (last) updateBar(last);
+    if (job.status === "done") {
+      await showReport(state);
+      return;
+    }
+    if (job.status === "error") {
+      fail(job.error || "Scan failed.");
+      return;
+    }
+    window.setTimeout(() => poll(state), 1000);
+  } catch (exc) {
+    fail(exc.message || "This scan is not on this server.");
   }
-  if (job.status === "error") {
-    fail(job.error || "Scan failed.");
-    return;
-  }
-  window.setTimeout(() => poll(state), 1000);
 }
 
 async function showReport(state) {
+  if (state.reportShown) return;
   const report = await fetchJson(withBase(`/api/scans/${state.id}/report`));
   state.report = report;
   document.getElementById("progress-panel").classList.add("is-done");
@@ -190,6 +215,7 @@ async function showReport(state) {
     });
   });
   redrawTables(state);
+  state.reportShown = true;
 }
 
 function renderReport(state) {
@@ -525,6 +551,14 @@ function updateBar(event) {
   const bar = document.querySelector(".bar");
   const fill = document.getElementById("progress-bar");
   if (!bar || !fill) return;
+  if (event && (event.phase === "done" || event.phase === "error")) {
+    bar.classList.remove("is-busy");
+    if (event.phase === "done") {
+      fill.style.width = "100%";
+      bar.setAttribute("aria-valuenow", "100");
+    }
+    return;
+  }
   const total = Number(event.total) || 0;
   const done = Number(event.completed) || 0;
   if (total > 0) {
@@ -539,9 +573,14 @@ function updateBar(event) {
 
 function fail(message) {
   const banner = document.getElementById("scan-error");
-  banner.hidden = false;
-  banner.textContent = message;
-  document.getElementById("progress-phase").textContent = "Scan failed";
+  if (banner) {
+    banner.hidden = false;
+    banner.textContent = message;
+  }
+  const phase = document.getElementById("progress-phase");
+  if (phase) phase.textContent = "Scan failed";
+  const bar = document.querySelector(".bar");
+  if (bar) bar.classList.remove("is-busy");
 }
 
 async function fetchJson(url) {

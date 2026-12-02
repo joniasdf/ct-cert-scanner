@@ -56,6 +56,14 @@ def _serve(argv: list[str]) -> int:
             "Defaults to CT_CERT_SCANNER_BASE_PATH, then X-Forwarded-Prefix, then /."
         ),
     )
+    parser.add_argument(
+        "--data-dir",
+        default=None,
+        help=(
+            "Directory for saved scans. Defaults to CT_CERT_SCANNER_DATA_DIR or "
+            "~/.local/share/ct-cert-scanner."
+        ),
+    )
     parsed = parser.parse_args(argv)
     if not 1 <= parsed.port <= 65535:
         parser.error("Port must be between 1 and 65535.")
@@ -68,11 +76,14 @@ def _serve(argv: list[str]) -> int:
     import uvicorn
 
     from ct_cert_scanner.web.app import create_app
+    from ct_cert_scanner.web.jobs import default_data_dir
 
+    data_dir = Path(parsed.data_dir).expanduser() if parsed.data_dir else default_data_dir()
     public = f"http://{parsed.host}:{parsed.port}{base_path}/"
     print(f"ct-cert-scanner listening on {public}", file=sys.stderr)
+    print(f"Saving scans in {data_dir}", file=sys.stderr)
     uvicorn.run(
-        create_app(base_path=base_path),
+        create_app(base_path=base_path, data_dir=data_dir),
         host=parsed.host,
         port=parsed.port,
         log_level="info",

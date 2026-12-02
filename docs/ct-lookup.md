@@ -62,15 +62,18 @@ If every JSON request fails, two other sources are tried. Both can be turned off
    index and then filters `name_value` to the domain, a wildcard of the domain,
    or a subdomain. Each matching identity is its own row; deduplication puts the
    names back together. This path can take tens of seconds and can be cancelled
-   by the server. It is a fallback, not the primary path.
+   by the server. It is a fallback, not the primary path. Zero rows from the
+   JSON API, whether the request failed or the body was an empty list, are
+   treated as a miss. Zero rows from Postgres after that are a miss too, and
+   the scanner continues to Cert Spotter instead of reporting an empty inventory.
 2. **Cert Spotter** (`--no-certspotter` disables it).
    `https://api.certspotter.com/v1/issuances` with `include_subdomains` and
    `match_wildcards`. The public API often returns a smaller, mostly unexpired
    set and can rate-limit. The report names this source when it is used.
 
-If all three fail, the command exits 1 and the web UI marks the scan failed.
-An empty but successful response is not a failure: the domain simply has no
-matching certificates.
+If every source fails, the command exits 1 and the web UI marks the scan failed.
+An empty answer from the last source that responded means the domain has no
+matching certificates in that source.
 
 ## What this is not
 

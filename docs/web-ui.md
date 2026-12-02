@@ -74,6 +74,22 @@ way when the flag, the environment variable, and the header are all unset.
 An explicit `--base-path` is not replaced by the header. Prefer the flag when
 anything other than your proxy can open the port.
 
+## Saved scans
+
+Each scan is written under `--data-dir` (or `CT_CERT_SCANNER_DATA_DIR`, or
+`~/.local/share/ct-cert-scanner`). Restarting the process keeps finished
+reports, including PDF export. A scan that was still running when the process
+stopped is marked interrupted, and the page says so instead of spinning.
+
+If the id is not on this server, the scan page explains that and the API
+returns 404 with `This scan is not on this server.`
+
+Give the directory a volume in a container, or a restart will start empty:
+
+```bash
+ct-cert-scanner serve --base-path /certs --data-dir /var/lib/ct-cert-scanner
+```
+
 ## Using it
 
 1. Enter a domain. A URL such as `https://example.com/path` is accepted and

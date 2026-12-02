@@ -278,6 +278,7 @@ PDF from the command-line run quoted above (4 pages).
 | `--fail-on` | off | Exit 1 on `critical`, `high`, `medium`, or `low` (and worse) |
 | `serve --host` `--port` | `127.0.0.1:8080` | Web UI bind address |
 | `serve --base-path` | `CT_CERT_SCANNER_BASE_PATH`, or `/` | Public prefix, such as `/certs`. Also read from `X-Forwarded-Prefix` when unset |
+| `serve --data-dir` | `CT_CERT_SCANNER_DATA_DIR`, or `~/.local/share/ct-cert-scanner` | Saved scans. A restart can still open a finished report |
 
 The web form exposes the same scan settings under Options.
 

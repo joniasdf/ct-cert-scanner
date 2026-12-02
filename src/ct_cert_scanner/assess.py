@@ -75,7 +75,15 @@ def run_assessment(
     if not lookup.certificates:
         notes.append("No certificates for this domain were found in the CT source.")
 
-    progress(ProgressEvent(phase="done", message=f"Assessment of {options.domain} complete"))
+    finished_steps = max(len(hosts), 1)
+    progress(
+        ProgressEvent(
+            phase="done",
+            message=f"Assessment of {options.domain} complete",
+            completed=finished_steps,
+            total=finished_steps,
+        )
+    )
     return Assessment(
         domain=options.domain,
         started_at=started,

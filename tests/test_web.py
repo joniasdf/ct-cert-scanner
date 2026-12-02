@@ -1,10 +1,10 @@
 from datetime import datetime, timedelta, timezone
 
 from fastapi.testclient import TestClient
-from tests.test_reports import sample
 
 from ct_cert_scanner.models import ProgressEvent
 from ct_cert_scanner.web.app import create_app
+from tests.test_reports import sample
 
 NOW = datetime(2026, 12, 2, tzinfo=timezone.utc)
 

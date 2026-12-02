@@ -1,8 +1,7 @@
 import json
 
-from tests.test_reports import sample
-
 from ct_cert_scanner import cli
+from tests.test_reports import sample
 
 
 def test_cli_writes_json_and_respects_fail_on(tmp_path, monkeypatch):

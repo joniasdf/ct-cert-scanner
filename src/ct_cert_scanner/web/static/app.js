@@ -1,0 +1,569 @@
+const GRADE_RANK = { F: 0, D: 1, C: 2, B: 3, A: 4, "N/A": 5 };
+const ATTENTION_RANK = { expired: 0, expiring: 1, not_yet_valid: 2, valid: 3, unknown: 4 };
+
+function el(tag, attrs = {}, children = []) {
+  const node = document.createElement(tag);
+  Object.entries(attrs).forEach(([key, value]) => {
+    if (value == null || value === false) return;
+    if (key === "class") node.className = value;
+    else if (key === "text") node.textContent = value;
+    else if (key === "html") node.innerHTML = value;
+    else node.setAttribute(key, value);
+  });
+  for (const child of [].concat(children)) {
+    if (child == null || child === false) continue;
+    node.append(child.nodeType ? child : document.createTextNode(String(child)));
+  }
+  return node;
+}
+
+function bootHome() {
+  const form = document.getElementById("scan-form");
+  if (!form) return;
+  const error = document.getElementById("form-error");
+  const button = form.querySelector("button[type=submit]");
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    error.hidden = true;
+    button.disabled = true;
+    const body = formPayload(form);
+    try {
+      const response = await fetch("/api/scans", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(payload.detail || "Could not start the scan.");
+      }
+      window.location.href = payload.url;
+    } catch (exc) {
+      error.hidden = false;
+      error.textContent = exc.message || "Could not start the scan.";
+      button.disabled = false;
+    }
+  });
+}
+
+function formPayload(form) {
+  const number = (name, fallback) => {
+    const value = Number(form.elements[name].value);
+    return Number.isFinite(value) ? value : fallback;
+  };
+  const checked = (name) => Boolean(form.elements[name].checked);
+  return {
+    domain: form.elements.domain.value.trim(),
+    port: number("port", 443),
+    max_hosts: number("max_hosts", 25),
+    expiry_days: number("expiry_days", 30),
+    ct_timeout: number("ct_timeout", 45),
+    ct_retries: number("ct_retries", 4),
+    ct_limit: number("ct_limit", 2000),
+    concurrency: number("concurrency", 6),
+    per_server_connections: number("per_server_connections", 4),
+    network_timeout: number("network_timeout", 8),
+    network_retries: number("network_retries", 2),
+    exclude_expired: checked("exclude_expired"),
+    ct_only: checked("ct_only"),
+    full: checked("full"),
+    postgres_fallback: checked("postgres_fallback"),
+    certspotter_fallback: checked("certspotter_fallback"),
+  };
+}
+
+function bootScan() {
+  const root = document.getElementById("scan-app");
+  if (!root) return;
+  const id = root.dataset.scanId;
+  const state = {
+    id,
+    report: null,
+    expanded: new Set(),
+    hostFilter: "all",
+    certFilter: "all",
+    query: "",
+    hostSort: { key: "grade", dir: 1 },
+    certSort: { key: "status", dir: 1 },
+  };
+  load(state);
+}
+
+async function load(state) {
+  const job = await fetchJson(`/api/scans/${state.id}`);
+  if (job.status === "done") {
+    paintLog(job.events || []);
+    await showReport(state);
+    return;
+  }
+  if (job.status === "error") {
+    paintLog(job.events || []);
+    fail(job.error || "Scan failed.");
+    return;
+  }
+  subscribe(state);
+}
+
+function subscribe(state) {
+  let source;
+  try {
+    source = new EventSource(`/api/scans/${state.id}/events`);
+  } catch (_exc) {
+    poll(state);
+    return;
+  }
+  source.onmessage = (message) => {
+    const event = JSON.parse(message.data);
+    if (event.phase === "eof") {
+      source.close();
+      if (event.message === "error") fail(event.error || "Scan failed.");
+      else showReport(state);
+      return;
+    }
+    appendLog(event);
+    updateBar(event);
+  };
+  source.onerror = () => {
+    source.close();
+    poll(state);
+  };
+}
+
+async function poll(state) {
+  const job = await fetchJson(`/api/scans/${state.id}`);
+  paintLog(job.events || []);
+  const last = (job.events || []).at(-1);
+  if (last) updateBar(last);
+  if (job.status === "done") {
+    await showReport(state);
+    return;
+  }
+  if (job.status === "error") {
+    fail(job.error || "Scan failed.");
+    return;
+  }
+  window.setTimeout(() => poll(state), 1000);
+}
+
+async function showReport(state) {
+  const report = await fetchJson(`/api/scans/${state.id}/report`);
+  state.report = report;
+  document.getElementById("progress-panel").classList.add("is-done");
+  document.getElementById("progress-phase").textContent = "Scan complete";
+  const log = document.getElementById("progress-log");
+  const toggle = document.getElementById("log-toggle");
+  log.hidden = true;
+  toggle.hidden = false;
+  toggle.addEventListener("click", () => {
+    log.hidden = !log.hidden;
+    toggle.textContent = log.hidden ? "Show log" : "Hide log";
+  });
+  const bar = document.querySelector(".bar");
+  bar.classList.remove("is-busy");
+  bar.setAttribute("aria-valuenow", "100");
+  document.getElementById("progress-bar").style.width = "100%";
+  const mount = document.getElementById("report");
+  mount.hidden = false;
+  mount.replaceChildren(renderReport(state));
+  mount.querySelector("#filter-query").addEventListener("input", (event) => {
+    state.query = event.target.value.trim().toLowerCase();
+    redrawTables(state);
+  });
+  mount.querySelectorAll("[data-host-filter]").forEach((button) => {
+    button.addEventListener("click", () => {
+      state.hostFilter = button.dataset.hostFilter;
+      syncChips(mount, "[data-host-filter]", "data-host-filter", state.hostFilter);
+      redrawTables(state);
+    });
+  });
+  mount.querySelectorAll("[data-cert-filter]").forEach((button) => {
+    button.addEventListener("click", () => {
+      state.certFilter = button.dataset.certFilter;
+      syncChips(mount, "[data-cert-filter]", "data-cert-filter", state.certFilter);
+      redrawTables(state);
+    });
+  });
+  redrawTables(state);
+}
+
+function renderReport(state) {
+  const report = state.report;
+  const summary = report.summary;
+  const root = el("div", {});
+  const hero = el("div", { class: "report-hero" }, [
+    el("div", {}, [
+      el("p", { class: "kicker", text: "Report" }),
+      el("h1", { text: report.domain }),
+      el("p", {
+        class: "muted",
+        text: `${report.ct_source} · ${formatWhen(report.finished_at)}`,
+      }),
+    ]),
+    el("div", { class: `stamp grade-${summary.overall_grade}` }, [
+      el("span", { text: "Grade" }),
+      el("b", { text: summary.overall_grade }),
+    ]),
+  ]);
+  const exports = el("div", { class: "exports" }, [
+    el("a", { class: "primary", href: exportUrl(state, "pdf"), text: "Download PDF" }),
+    el("a", { class: "ghost", href: exportUrl(state, "json"), text: "JSON" }),
+    el("a", { class: "ghost", href: exportUrl(state, "md"), text: "Markdown" }),
+    el("a", { class: "ghost", href: exportUrl(state, "html"), text: "HTML" }),
+  ]);
+  root.append(
+    hero,
+    exports,
+    cards(summary, report.expiry_days),
+    el("div", { class: "toolbar" }, [
+      el("input", { id: "filter-query", type: "search", placeholder: "Filter hosts, issuers, names" }),
+      ...["all", "problems", "unreachable", "expiring"].map((name) =>
+        el("button", {
+          class: name === "all" ? "chip is-on" : "chip",
+          type: "button",
+          "data-host-filter": name,
+          text: hostFilterLabel(name),
+        }),
+      ),
+    ]),
+    el("h2", { text: "Hosts" }),
+    el("div", { class: "table-wrap" }, [
+      el("table", { class: "grid", id: "host-table" }, [
+        el("thead", {}, [
+          el("tr", {}, ["Host", "Grade", "Certificate", "Expires", "Protocols", "Findings"].map((label, index) => {
+            const keys = ["host", "grade", "certificate", "expires", "protocols", "findings"];
+            return el("th", { text: label, "data-sort": keys[index], scope: "col" });
+          })),
+        ]),
+        el("tbody", { id: "host-body" }),
+      ]),
+    ]),
+    el("h2", { text: "Findings" }),
+    findingsBlock(report),
+    el("h2", { text: "Certificates" }),
+    el("div", { class: "toolbar" }, ["all", "valid", "expired", "expiring"].map((name) =>
+      el("button", {
+        class: name === "all" ? "chip is-on" : "chip",
+        type: "button",
+        "data-cert-filter": name,
+        text: name === "all" ? "All certificates" : name[0].toUpperCase() + name.slice(1),
+      }),
+    )),
+    el("div", { class: "table-wrap" }, [
+      el("table", { class: "grid", id: "cert-table" }, [
+        el("thead", {}, [
+          el("tr", {}, ["Status", "Not after", "Not before", "Issuer", "Names"].map((label, index) => {
+            const keys = ["status", "not_after", "not_before", "issuer", "names"];
+            return el("th", { text: label, "data-sort": keys[index], scope: "col" });
+          })),
+        ]),
+        el("tbody", { id: "cert-body" }),
+      ]),
+    ]),
+    notesBlock(report),
+  );
+  root.querySelectorAll("#host-table th").forEach((header) => {
+    header.addEventListener("click", () => {
+      toggleSort(state.hostSort, header.dataset.sort);
+      redrawTables(state);
+    });
+  });
+  root.querySelectorAll("#cert-table th").forEach((header) => {
+    header.addEventListener("click", () => {
+      toggleSort(state.certSort, header.dataset.sort);
+      redrawTables(state);
+    });
+  });
+  return root;
+}
+
+function redrawTables(state) {
+  const query = state.query;
+  const hosts = state.report.hosts
+    .filter((host) => hostMatches(host, state.hostFilter, query))
+    .sort((a, b) => compareHost(a, b, state.hostSort));
+  const body = document.getElementById("host-body");
+  body.replaceChildren();
+  if (!hosts.length) {
+    body.append(el("tr", {}, [el("td", { class: "empty", colspan: "6", text: "No hosts match this filter." })]));
+  }
+  hosts.forEach((host) => {
+    const cert = host.certificate || {};
+    const protocols = (host.protocols || []).filter((item) => item.supported).map((item) => item.version).join(", ") || "—";
+    const findingCount = (host.findings || []).filter((item) => item.severity !== "info").length;
+    const rowClass = cert.attention === "expired" ? "is-expired" : cert.attention === "expiring" ? "is-expiring" : "";
+    const row = el("tr", { class: rowClass }, [
+      el("td", {}, [
+        el("button", { class: "expander", type: "button", text: host.hostname, "data-host": host.hostname }),
+      ]),
+      el("td", { class: `grade-${host.grade}`, text: host.grade }),
+      el("td", { text: cert.common_name || host.status.replaceAll("_", " ") }),
+      el("td", { text: cert.not_after ? cert.not_after.slice(0, 10) : "—" }),
+      el("td", { text: protocols }),
+      el("td", { text: String(findingCount) }),
+    ]);
+    const detail = el("tr", { class: "detail" }, [
+      el("td", { colspan: "6" }, [hostDetail(host)]),
+    ]);
+    detail.hidden = !state.expanded.has(host.hostname);
+    row.querySelector("button").addEventListener("click", () => {
+      if (state.expanded.has(host.hostname)) state.expanded.delete(host.hostname);
+      else state.expanded.add(host.hostname);
+      detail.hidden = !state.expanded.has(host.hostname);
+    });
+    body.append(row, detail);
+  });
+
+  const certs = state.report.certificates
+    .filter((cert) => certMatches(cert, state.certFilter, query))
+    .sort((a, b) => compareCert(a, b, state.certSort));
+  const certBody = document.getElementById("cert-body");
+  certBody.replaceChildren();
+  if (!certs.length) {
+    certBody.append(el("tr", {}, [el("td", { class: "empty", colspan: "5", text: "No certificates match this filter." })]));
+  }
+  certs.forEach((cert) => {
+    const rowClass = cert.attention === "expired" ? "is-expired" : cert.attention === "expiring" ? "is-expiring" : "";
+    certBody.append(
+      el("tr", { class: rowClass }, [
+        el("td", {}, [el("span", { class: `pill ${cert.attention}`, text: cert.attention.replaceAll("_", " ") })]),
+        el("td", { class: "nowrap", text: day(cert.not_after) }),
+        el("td", { class: "nowrap", text: day(cert.not_before) }),
+        el("td", { text: cert.issuer_cn || "" }),
+        el("td", { text: (cert.names || []).join(", ") }),
+      ]),
+    );
+  });
+}
+
+function hostDetail(host) {
+  const cert = host.certificate || {};
+  const facts = el("dl", {});
+  const add = (label, value) => {
+    if (!value) return;
+    facts.append(el("dt", { text: label }), el("dd", { text: value }));
+  };
+  add("Status", host.status.replaceAll("_", " "));
+  add("Address", host.ip_address);
+  add("Error", host.error);
+  if (cert.common_name) {
+    add("Subject", cert.subject || cert.common_name);
+    add("Issuer", cert.issuer);
+    add("Serial", cert.serial);
+    add("Key", cert.key);
+    add("Validity", `${day(cert.not_before)} → ${day(cert.not_after)} (${cert.status || "unknown"})`);
+    add("Names", (cert.dns_names || []).join(", "));
+    add("Trust", cert.trusted ? `Trusted by ${(cert.trust_stores || []).join(", ")}` : "Not trusted");
+    add("Hostname", cert.hostname_match ? "Matches this host" : "Does not match this host");
+    add("Validation", cert.validation_error);
+  }
+  const protocols = el("div", {});
+  (host.protocols || []).forEach((item) => {
+    const label = item.supported ? `${item.version}: ${(item.suites || []).length} suites` : item.supported === false ? `${item.version}: not offered` : `${item.version}: ${item.error || "not checked"}`;
+    protocols.append(el("p", { text: label }));
+    (item.weak || []).forEach((name) => protocols.append(el("p", { class: "sev-high", text: name })));
+  });
+  const checks = el("div", { class: "check-grid" });
+  Object.entries(host.checks || {}).forEach(([name, value]) => {
+    checks.append(el("div", {}, [el("span", { text: name.replaceAll("_", " ") }), el("b", { text: value })]));
+  });
+  const findings = el("ul", { class: "notes" });
+  (host.findings || []).forEach((item) => {
+    findings.append(
+      el("li", {}, [
+        el("span", { class: `pill ${item.severity}`, text: item.severity }),
+        ` ${item.title}. ${item.detail}`,
+      ]),
+    );
+  });
+  return el("div", { class: "detail-grid" }, [
+    el("div", {}, [facts, findings.childNodes.length ? findings : el("p", { class: "muted", text: "No findings." })]),
+    el("div", {}, [el("h3", { text: "Protocols" }), protocols, el("h3", { text: "Checks" }), checks]),
+  ]);
+}
+
+function findingsBlock(report) {
+  const rows = report.findings || [];
+  if (!rows.length) return el("p", { class: "muted", text: "No findings above informational." });
+  return el("div", { class: "table-wrap" }, [
+    el("table", { class: "grid" }, [
+      el("thead", {}, [el("tr", {}, ["Severity", "Host", "Finding"].map((label) => el("th", { text: label })))]),
+      el("tbody", {}, rows.map((row) =>
+        el("tr", {}, [
+          el("td", {}, [el("span", { class: `pill ${row.severity}`, text: row.severity })]),
+          el("td", { text: row.hostname }),
+          el("td", {}, [row.title, el("div", { class: "muted", text: row.detail })]),
+        ]),
+      )),
+    ]),
+  ]);
+}
+
+function notesBlock(report) {
+  const block = el("section", {});
+  const names = report.names || [];
+  if ((report.ct_notes || []).length || names.length) {
+    block.append(el("h2", { text: "Notes" }));
+    const list = el("ul", { class: "notes" });
+    (report.ct_notes || []).forEach((note) => list.append(el("li", { text: note })));
+    names.forEach((note) => list.append(el("li", { text: `${note.name} — ${note.detail}` })));
+    block.append(list);
+  }
+  return block;
+}
+
+function cards(summary, expiryDays) {
+  const items = [
+    ["Hosts scanned", summary.hosts_scanned],
+    ["Unreachable", summary.hosts_failed],
+    ["Valid CT certs", summary.certificates_valid],
+    ["Expired CT certs", summary.certificates_expired],
+    [`Expiring ≤ ${expiryDays}d`, summary.certificates_expiring],
+    ["Critical", summary.findings.critical],
+    ["High", summary.findings.high],
+    ["Medium", summary.findings.medium],
+  ];
+  return el("section", { class: "cards" }, items.map(([label, value]) =>
+    el("div", { class: "card" }, [el("span", { text: label }), el("strong", { text: String(value) })]),
+  ));
+}
+
+function hostMatches(host, filter, query) {
+  const cert = host.certificate || {};
+  if (filter === "problems" && !["F", "D", "C"].includes(host.grade) && host.status === "scanned") return false;
+  if (filter === "unreachable" && host.status === "scanned") return false;
+  if (filter === "expiring" && !["expiring", "expired"].includes(cert.attention)) return false;
+  if (!query) return true;
+  const haystack = [
+    host.hostname,
+    host.grade,
+    host.status,
+    cert.common_name,
+    cert.issuer_cn,
+    ...(cert.dns_names || []),
+    ...(host.findings || []).map((item) => item.title),
+  ].join(" ").toLowerCase();
+  return haystack.includes(query);
+}
+
+function certMatches(cert, filter, query) {
+  if (filter === "valid" && cert.attention !== "valid" && cert.attention !== "expiring") return false;
+  if (filter === "expired" && cert.attention !== "expired") return false;
+  if (filter === "expiring" && cert.attention !== "expiring") return false;
+  if (!query) return true;
+  return [cert.issuer_cn, cert.common_name, ...(cert.names || [])].join(" ").toLowerCase().includes(query);
+}
+
+function compareHost(a, b, sort) {
+  const value = (host) => {
+    if (sort.key === "grade") return GRADE_RANK[host.grade] ?? 9;
+    if (sort.key === "expires") return host.certificate?.not_after || "9999";
+    if (sort.key === "findings") return (host.findings || []).filter((item) => item.severity !== "info").length;
+    if (sort.key === "certificate") return host.certificate?.common_name || "";
+    if (sort.key === "protocols") return (host.protocols || []).filter((item) => item.supported).map((item) => item.version).join(",");
+    return host.hostname;
+  };
+  return compareValues(value(a), value(b), sort.dir);
+}
+
+function compareCert(a, b, sort) {
+  const value = (cert) => {
+    if (sort.key === "status") return ATTENTION_RANK[cert.attention] ?? 9;
+    if (sort.key === "issuer") return cert.issuer_cn || "";
+    if (sort.key === "names") return (cert.names || []).join(",");
+    return cert[sort.key] || "";
+  };
+  const primary = compareValues(value(a), value(b), sort.dir);
+  if (primary !== 0 || sort.key === "not_after") return primary;
+  return compareValues(a.not_after || "", b.not_after || "", 1);
+}
+
+function compareValues(a, b, dir) {
+  if (typeof a === "number" && typeof b === "number") return (a - b) * dir;
+  return String(a).localeCompare(String(b)) * dir;
+}
+
+function toggleSort(sort, key) {
+  if (sort.key === key) sort.dir *= -1;
+  else {
+    sort.key = key;
+    sort.dir = 1;
+  }
+}
+
+function syncChips(root, selector, attr, value) {
+  root.querySelectorAll(selector).forEach((button) => {
+    button.classList.toggle("is-on", button.getAttribute(attr) === value);
+  });
+}
+
+function paintLog(events) {
+  const log = document.getElementById("progress-log");
+  log.replaceChildren();
+  events.forEach((event) => appendLog(event));
+  const last = events.at(-1);
+  if (last) updateBar(last);
+}
+
+function appendLog(event) {
+  if (!event || event.phase === "eof") return;
+  const log = document.getElementById("progress-log");
+  if (!log) return;
+  const time = event.ts ? event.ts.slice(11, 19) : "";
+  log.append(el("li", {}, [time ? el("time", { text: time }) : null, event.message || ""]));
+  log.scrollTop = log.scrollHeight;
+  const phase = document.getElementById("progress-phase");
+  if (phase && event.message) phase.textContent = event.message;
+}
+
+function updateBar(event) {
+  const bar = document.querySelector(".bar");
+  const fill = document.getElementById("progress-bar");
+  if (!bar || !fill) return;
+  const total = Number(event.total) || 0;
+  const done = Number(event.completed) || 0;
+  if (total > 0) {
+    bar.classList.remove("is-busy");
+    const pct = Math.max(4, Math.min(100, Math.round((done / total) * 100)));
+    fill.style.width = `${pct}%`;
+    bar.setAttribute("aria-valuenow", String(pct));
+  } else {
+    bar.classList.add("is-busy");
+  }
+}
+
+function fail(message) {
+  const banner = document.getElementById("scan-error");
+  banner.hidden = false;
+  banner.textContent = message;
+  document.getElementById("progress-phase").textContent = "Scan failed";
+}
+
+async function fetchJson(url) {
+  const response = await fetch(url);
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const detail = payload.detail || `Request failed (${response.status})`;
+    throw new Error(typeof detail === "string" ? detail : "Request failed");
+  }
+  return payload;
+}
+
+function exportUrl(state, kind) {
+  return `/api/scans/${state.id}/export.${kind}`;
+}
+
+function hostFilterLabel(name) {
+  return { all: "All hosts", problems: "Problems", unreachable: "Unreachable", expiring: "Expiring" }[name];
+}
+
+function day(value) {
+  return value ? String(value).slice(0, 10) : "—";
+}
+
+function formatWhen(value) {
+  if (!value) return "";
+  return String(value).replace("T", " ").replace("Z", " UTC");
+}
+
+bootHome();
+bootScan();

@@ -1,0 +1,91 @@
+# Web UI and PDF export
+
+## Start the UI
+
+```bash
+ct-cert-scanner serve
+```
+
+The server listens on `http://127.0.0.1:8080`. Bind another interface only when
+you mean to:
+
+```bash
+ct-cert-scanner serve --host 127.0.0.1 --port 8743
+```
+
+The default bind address is the loopback interface. The page is a local control
+panel for the same scan the CLI runs. It is not an anonymous proxy: anyone who
+can open the port can start scans, so leave it on localhost unless the host is
+already restricted.
+
+## Using it
+
+1. Enter a domain. A URL such as `https://example.com/path` is accepted and
+   reduced to `example.com`.
+2. Open **Options** for the port, host cap, expiry window, CT retries, and
+   fallbacks. Defaults match the CLI.
+3. Submit. The browser opens `/scans/<id>` and follows progress with a
+   server-sent event stream: CT attempts, deduplicated certificate count, each
+   host as it connects, and each host as it finishes.
+4. When the scan completes, the same page becomes the report.
+
+The report has:
+
+- a grade stamp and summary cards (hosts, unreachable names, valid and expired
+  CT certificates, certificates inside the expiry window, finding counts)
+- a host table you can filter (all, problems, unreachable, expiring) and sort
+  by column
+- a search box over hostnames, issuers, and names
+- expandable per-host details: certificate, trust, hostname match, protocols,
+  weak ciphers, and each check
+- a certificate table with expired rows tinted red and expiring rows tinted
+  amber, with its own status filter
+- export links for PDF, JSON, Markdown, and HTML
+
+Two scans can run at once. A third request is rejected until one finishes.
+Refresh the scan page to reconnect; a finished scan renders the report again.
+
+## PDF
+
+The PDF is produced with WeasyPrint from a print layout, not a screenshot of
+the page. It has:
+
+- a cover with the domain, overall grade, and summary counts
+- findings grouped by severity
+- one section per host (certificate, protocols, checks, findings)
+- the Certificate Transparency inventory, with expired and expiring rows shaded
+
+From the CLI:
+
+```bash
+ct-cert-scanner example.com --pdf review.pdf
+```
+
+From the web UI, use **Download PDF**, which fetches
+`/api/scans/<id>/export.pdf`. The same scan also exports JSON, Markdown, and
+HTML from the buttons next to it.
+
+WeasyPrint needs Pango and related libraries. On Debian or Ubuntu:
+
+```bash
+sudo apt-get install libpango-1.0-0 libpangocairo-1.0-0 libgdk-pixbuf-2.0-0 \
+  shared-mime-info fonts-liberation libharfbuzz-subset0
+```
+
+If those libraries are missing, the scan still finishes and the other report
+formats still write. `--pdf` and the PDF button return a clear error instead.
+
+## API
+
+The UI is a thin client over these routes:
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `POST` | `/api/scans` | Start a scan. Body is JSON of the same options as the CLI |
+| `GET` | `/api/scans/{id}` | Status, error, and the progress event list |
+| `GET` | `/api/scans/{id}/events` | Server-sent events, including a final `eof` event |
+| `GET` | `/api/scans/{id}/report` | Full report JSON once the scan has finished |
+| `GET` | `/api/scans/{id}/export.pdf` | PDF download |
+| `GET` | `/api/scans/{id}/export.json` | JSON download |
+| `GET` | `/api/scans/{id}/export.md` | Markdown download |
+| `GET` | `/api/scans/{id}/export.html` | Standalone HTML download |

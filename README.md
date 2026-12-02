@@ -163,6 +163,65 @@ watch the Certificate Transparency lookup and each TLS scan, then read the
 report: summary cards, a grade per host, expired and expiring rows highlighted,
 sortable and filterable tables, and expandable host details.
 
+To publish it under a subpath, set the prefix the browser uses. The flag and
+the environment variable are the same setting; the flag wins when both are set.
+
+```bash
+ct-cert-scanner serve --base-path /certs
+CT_CERT_SCANNER_BASE_PATH=/certs ct-cert-scanner serve
+```
+
+That prefix is used for every page, stylesheet, script, API call, progress
+stream, and PDF or other download. With no prefix configured, the UI still
+lives at `/`.
+
+The app accepts the prefix whether or not the reverse proxy removes it before
+forwarding. If neither the flag nor the variable is set, an `X-Forwarded-Prefix`
+header (or the ASGI `root_path`) supplies it for that request. Set
+`--base-path` when the process is reachable by anyone but the proxy, so a
+client cannot choose the prefix. Leave the process on localhost otherwise.
+
+Caddy, prefix removed by the proxy (`handle_path`). The app sees `/` and still
+writes links under `/certs`:
+
+```caddyfile
+joni.rapanen.fi {
+	handle_path /certs/* {
+		reverse_proxy 127.0.0.1:8080
+	}
+}
+```
+
+```bash
+ct-cert-scanner serve --host 127.0.0.1 --port 8080 --base-path /certs
+```
+
+The same Caddy block can send the prefix instead of configuring the process:
+
+```caddyfile
+handle_path /certs/* {
+	reverse_proxy 127.0.0.1:8080 {
+		header_up X-Forwarded-Prefix /certs
+	}
+}
+```
+
+Caddy, prefix left on the request (`handle`). The app sees `/certs/...` and
+strips that prefix before routing:
+
+```caddyfile
+joni.rapanen.fi {
+	handle /certs/* {
+		reverse_proxy 127.0.0.1:8080
+	}
+}
+```
+
+Use the same `--base-path /certs`, or `header_up X-Forwarded-Prefix /certs`,
+so the app knows which prefix to remove and which prefix to put on links.
+`handle` without either of those leaves `/certs` on the path and the UI, which
+is mounted at `/`, will not find its routes.
+
 ![Home page](docs/images/ui-home.png)
 
 ![Live progress while crt.sh is queried](docs/images/ui-progress.png)
@@ -218,6 +277,7 @@ PDF from the command-line run quoted above (4 pages).
 | `--quiet` | off | No progress, no terminal report |
 | `--fail-on` | off | Exit 1 on `critical`, `high`, `medium`, or `low` (and worse) |
 | `serve --host` `--port` | `127.0.0.1:8080` | Web UI bind address |
+| `serve --base-path` | `CT_CERT_SCANNER_BASE_PATH`, or `/` | Public prefix, such as `/certs`. Also read from `X-Forwarded-Prefix` when unset |
 
 The web form exposes the same scan settings under Options.
 

@@ -25,6 +25,7 @@ examples:
   ct-cert-scanner --exclude-expired --ct-only example.com
   ct-cert-scanner serve
   ct-cert-scanner serve --host 127.0.0.1 --port 8080
+  ct-cert-scanner serve --base-path /certs
 """
 
 
@@ -47,15 +48,35 @@ def _serve(argv: list[str]) -> int:
     )
     parser.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080)")
+    parser.add_argument(
+        "--base-path",
+        default=None,
+        help=(
+            "Public URL prefix, such as /certs, when the UI is mounted under a subpath. "
+            "Defaults to CT_CERT_SCANNER_BASE_PATH, then X-Forwarded-Prefix, then /."
+        ),
+    )
     parsed = parser.parse_args(argv)
     if not 1 <= parsed.port <= 65535:
         parser.error("Port must be between 1 and 65535.")
+    from ct_cert_scanner.web.basepath import BasePathError, configured_base_path
+
+    try:
+        base_path = configured_base_path(parsed.base_path)
+    except BasePathError as exc:
+        parser.error(str(exc))
     import uvicorn
 
     from ct_cert_scanner.web.app import create_app
 
-    print(f"ct-cert-scanner listening on http://{parsed.host}:{parsed.port}", file=sys.stderr)
-    uvicorn.run(create_app(), host=parsed.host, port=parsed.port, log_level="info")
+    public = f"http://{parsed.host}:{parsed.port}{base_path}/"
+    print(f"ct-cert-scanner listening on {public}", file=sys.stderr)
+    uvicorn.run(
+        create_app(base_path=base_path),
+        host=parsed.host,
+        port=parsed.port,
+        log_level="info",
+    )
     return 0
 
 

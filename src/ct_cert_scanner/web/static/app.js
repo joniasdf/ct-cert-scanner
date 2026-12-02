@@ -1,6 +1,12 @@
 const GRADE_RANK = { F: 0, D: 1, C: 2, B: 3, A: 4, "N/A": 5 };
 const ATTENTION_RANK = { expired: 0, expiring: 1, not_yet_valid: 2, valid: 3, unknown: 4 };
 
+function withBase(path) {
+  const base = String(window.CT_BASE_PATH || "").replace(/\/$/, "");
+  const suffix = path.startsWith("/") ? path : `/${path}`;
+  return base + suffix;
+}
+
 function el(tag, attrs = {}, children = []) {
   const node = document.createElement(tag);
   Object.entries(attrs).forEach(([key, value]) => {
@@ -28,7 +34,7 @@ function bootHome() {
     button.disabled = true;
     const body = formPayload(form);
     try {
-      const response = await fetch("/api/scans", {
+      const response = await fetch(withBase("/api/scans"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
@@ -90,7 +96,7 @@ function bootScan() {
 }
 
 async function load(state) {
-  const job = await fetchJson(`/api/scans/${state.id}`);
+  const job = await fetchJson(withBase(`/api/scans/${state.id}`));
   if (job.status === "done") {
     paintLog(job.events || []);
     await showReport(state);
@@ -107,7 +113,7 @@ async function load(state) {
 function subscribe(state) {
   let source;
   try {
-    source = new EventSource(`/api/scans/${state.id}/events`);
+    source = new EventSource(withBase(`/api/scans/${state.id}/events`));
   } catch (_exc) {
     poll(state);
     return;
@@ -130,7 +136,7 @@ function subscribe(state) {
 }
 
 async function poll(state) {
-  const job = await fetchJson(`/api/scans/${state.id}`);
+  const job = await fetchJson(withBase(`/api/scans/${state.id}`));
   paintLog(job.events || []);
   const last = (job.events || []).at(-1);
   if (last) updateBar(last);
@@ -146,7 +152,7 @@ async function poll(state) {
 }
 
 async function showReport(state) {
-  const report = await fetchJson(`/api/scans/${state.id}/report`);
+  const report = await fetchJson(withBase(`/api/scans/${state.id}/report`));
   state.report = report;
   document.getElementById("progress-panel").classList.add("is-done");
   document.getElementById("progress-phase").textContent = "Scan complete";
@@ -549,7 +555,7 @@ async function fetchJson(url) {
 }
 
 function exportUrl(state, kind) {
-  return `/api/scans/${state.id}/export.${kind}`;
+  return withBase(`/api/scans/${state.id}/export.${kind}`);
 }
 
 function hostFilterLabel(name) {

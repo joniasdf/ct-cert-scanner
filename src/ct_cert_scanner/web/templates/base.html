@@ -4,12 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}ct-cert-scanner{% endblock %}</title>
-  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/static/app.css">
+  <link rel="icon" href="{{ base_path }}/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="{{ base_path }}/static/app.css">
 </head>
 <body>
   <header class="site-header">
-    <a class="wordmark" href="/">ct-cert-scanner</a>
+    <a class="wordmark" href="{{ base_path }}/">ct-cert-scanner</a>
     <p class="header-note">Local review · port 443 unless you change it</p>
   </header>
   <main>
@@ -19,6 +19,7 @@
     Scan only hostnames you are allowed to test. Certificate Transparency shows names that
     appeared on a certificate; it does not prove those hosts are yours.
   </footer>
-  <script src="/static/app.js"></script>
+  <script>window.CT_BASE_PATH = "{{ base_path }}";</script>
+  <script src="{{ base_path }}/static/app.js"></script>
 </body>
 </html>

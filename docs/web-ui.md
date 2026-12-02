@@ -18,15 +18,72 @@ panel for the same scan the CLI runs. It is not an anonymous proxy: anyone who
 can open the port can start scans, so leave it on localhost unless the host is
 already restricted.
 
+## Subpath
+
+The UI can be mounted at a prefix such as `https://joni.rapanen.fi/certs/`.
+Pages, static files, the scan API, the progress stream, and the PDF, JSON,
+Markdown, and HTML downloads all use that prefix. With no prefix, those URLs
+stay at `/`.
+
+```bash
+ct-cert-scanner serve --base-path /certs
+```
+
+`CT_CERT_SCANNER_BASE_PATH` sets the same value. The command-line flag wins
+when both are present. A value of `/`, empty, or omitted means the site root.
+The prefix is a URL path: `/certs` and `certs` are the same, and `..` is rejected.
+
+Two proxy layouts both work with that one setting.
+
+`handle_path` deletes `/certs` before the request reaches the app, so the app
+sees `/` and `/api/scans`. It still has to emit `/certs/...` links, because
+that is what the browser requests.
+
+```caddyfile
+joni.rapanen.fi {
+	handle_path /certs/* {
+		reverse_proxy 127.0.0.1:8080
+	}
+}
+```
+
+`handle` forwards `/certs/api/scans` unchanged. The app removes `/certs` and
+then routes the rest.
+
+```caddyfile
+joni.rapanen.fi {
+	handle /certs/* {
+		reverse_proxy 127.0.0.1:8080
+	}
+}
+```
+
+If you would rather not pass `--base-path`, have Caddy declare the prefix.
+This works for both `handle_path` and `handle`:
+
+```caddyfile
+handle_path /certs/* {
+	reverse_proxy 127.0.0.1:8080 {
+		header_up X-Forwarded-Prefix /certs
+	}
+}
+```
+
+An ASGI `root_path` of `/certs` (uvicorn `--root-path /certs`) is used the same
+way when the flag, the environment variable, and the header are all unset.
+An explicit `--base-path` is not replaced by the header. Prefer the flag when
+anything other than your proxy can open the port.
+
 ## Using it
 
 1. Enter a domain. A URL such as `https://example.com/path` is accepted and
    reduced to `example.com`.
 2. Open **Options** for the port, host cap, expiry window, CT retries, and
    fallbacks. Defaults match the CLI.
-3. Submit. The browser opens `/scans/<id>` and follows progress with a
-   server-sent event stream: CT attempts, deduplicated certificate count, each
-   host as it connects, and each host as it finishes.
+3. Submit. The browser opens `/scans/<id>` (or `/certs/scans/<id>` when a
+   prefix is configured) and follows progress with a server-sent event stream:
+   CT attempts, deduplicated certificate count, each host as it connects, and
+   each host as it finishes.
 4. When the scan completes, the same page becomes the report.
 
 The report has:
@@ -62,8 +119,8 @@ ct-cert-scanner example.com --pdf review.pdf
 ```
 
 From the web UI, use **Download PDF**, which fetches
-`/api/scans/<id>/export.pdf`. The same scan also exports JSON, Markdown, and
-HTML from the buttons next to it.
+`/api/scans/<id>/export.pdf` under the configured prefix. The same scan also
+exports JSON, Markdown, and HTML from the buttons next to it.
 
 WeasyPrint needs Pango and related libraries. On Debian or Ubuntu:
 

@@ -47,7 +47,8 @@ def run_assessment(
         ProgressEvent(
             phase="plan",
             message=(
-                f"{len(lookup.certificates)} certificates, {len(plan.targets)} hostnames to scan"
+                f"{len(lookup.certificates)} certificates after deduplication, "
+                f"{len(plan.targets)} hostnames to scan"
             ),
             completed=len(lookup.certificates),
             total=len(lookup.certificates),

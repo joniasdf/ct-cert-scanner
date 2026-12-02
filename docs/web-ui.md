@@ -100,14 +100,21 @@ ct-cert-scanner serve --base-path /certs --data-dir /var/lib/ct-cert-scanner
    prefix is configured) and follows progress with a server-sent event stream:
    CT attempts, deduplicated certificate count, each host as it connects, and
    each host as it finishes.
-4. When the scan completes, the same page becomes the report.
+4. While it runs, the page shows which source is being queried, how long the
+   wait has lasted, DNS results, and each TLS check. A per-host table updates
+   in place. The activity log is timestamped, collapsible, and kept with the
+   saved scan, so opening a finished scan still shows the timeline.
+5. When the scan completes, the same page becomes the report. The log
+   collapses; open Activity to read it again.
 
 The report has:
 
 - a grade stamp and summary cards (hosts, unreachable names, valid and expired
   CT certificates, certificates inside the expiry window, finding counts)
 - a host table you can filter (all, problems, unreachable, expiring) and sort
-  by column
+  by column, including a post-quantum key-exchange badge
+- a summary count of hosts that negotiated a hybrid post-quantum group
+  (the certificate itself stays classical)
 - a search box over hostnames, issuers, and names
 - expandable per-host details: certificate, trust, hostname match, protocols,
   weak ciphers, and each check

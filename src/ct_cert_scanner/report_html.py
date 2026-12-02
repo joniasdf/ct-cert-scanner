@@ -105,6 +105,7 @@ def _cards(summary: dict, expiry_days: int) -> str:
         (f"Expiring ≤ {expiry_days}d", str(summary["certificates_expiring"]), ""),
         ("Critical", str(summary["findings"]["critical"]), ""),
         ("High", str(summary["findings"]["high"]), ""),
+        ("PQC ready", str(summary.get("pqc_ready", 0)), ""),
     ]
     cards = []
     for label, value, css in items:
@@ -156,6 +157,12 @@ def _hosts(assessment: Assessment) -> str:
                 f"{'trusted' if cert.get('trusted') else 'not trusted'}, "
                 f"{'hostname matches' if cert.get('hostname_match') else 'hostname does not match'}</li>"
                 "</ul>"
+            )
+        pqc = host.pqc or {}
+        if pqc:
+            inner.append(
+                f"<p>Post-quantum key exchange: {escape(str(pqc.get('group') or pqc.get('detail') or 'not tested'))}. "
+                "The certificate remains classical.</p>"
             )
         supported = [item["version"] for item in host.protocols if item.get("supported")]
         if supported:

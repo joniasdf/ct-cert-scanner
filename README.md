@@ -236,6 +236,36 @@ These screenshots are from a real web scan of `example.com` on 2 December 2026,
 with the host cap set to 4. crt.sh was the source. The grade was B. Export
 buttons on that page download PDF, JSON, Markdown, and HTML for the same scan.
 
+While a scan runs, the page keeps a per-host status table and a timestamped
+activity log. The log names the Certificate Transparency source, retries,
+DNS results, and each TLS check as it finishes, including the hybrid
+post-quantum key exchange probe. Reopening a finished scan still shows that
+timeline. It collapses after the report appears.
+
+![Activity log for rapanen.fi, including the post-quantum probe](docs/images/ui-pqc-report.png)
+
+Post-quantum status is key exchange only. A host is PQC ready when it
+negotiates a hybrid TLS 1.3 group such as `X25519MLKEM768` (also
+`SecP256r1MLKEM768` and `SecP384r1MLKEM1024` when OpenSSL offers them, and
+`X25519Kyber768Draft00` if that OpenSSL build still lists it). The scanner
+sends a ClientHello that offers only those groups, using OpenSSL 3.5 or newer:
+
+```bash
+openssl s_client -connect host:443 -servername host -tls1_3 \
+  -groups X25519MLKEM768:SecP256r1MLKEM768:SecP384r1MLKEM1024 -brief
+```
+
+The certificate stays classical (RSA or ECDSA). Set `CT_CERT_SCANNER_OPENSSL`
+to the OpenSSL 3.5 binary if the system `openssl` is older. Without it, the
+PQC column says "not tested" and the rest of the scan still runs. The summary
+counts how many scanned hosts are PQC ready. The badge does not change the grade.
+
+![PQC column for rapanen.fi](docs/images/ui-pqc-column.png)
+
+On 2 December 2026, `cloudflare.com` and the hosts under `rapanen.fi`
+negotiated `X25519MLKEM768`. `github.com` and `wikipedia.org` did not, and are
+reported as classical key exchange.
+
 More on the pages and the HTTP API: [docs/web-ui.md](docs/web-ui.md).
 
 ## PDF
@@ -279,6 +309,7 @@ PDF from the command-line run quoted above (4 pages).
 | `serve --host` `--port` | `127.0.0.1:8080` | Web UI bind address |
 | `serve --base-path` | `CT_CERT_SCANNER_BASE_PATH`, or `/` | Public prefix, such as `/certs`. Also read from `X-Forwarded-Prefix` when unset |
 | `serve --data-dir` | `CT_CERT_SCANNER_DATA_DIR`, or `~/.local/share/ct-cert-scanner` | Saved scans. A restart can still open a finished report |
+| `CT_CERT_SCANNER_OPENSSL` | `openssl` on `PATH` | OpenSSL 3.5+ binary used for the hybrid key-exchange probe |
 
 The web form exposes the same scan settings under Options.
 

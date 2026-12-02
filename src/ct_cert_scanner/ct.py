@@ -9,6 +9,8 @@ Cert Spotter issuance API.
 from __future__ import annotations
 
 import json
+import threading
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -17,7 +19,7 @@ from typing import Any
 
 from ct_cert_scanner import __version__
 from ct_cert_scanner.domain import relevant_to_domain, split_certificate_names
-from ct_cert_scanner.formatting import normalize_serial, parse_timestamp, short
+from ct_cert_scanner.formatting import format_duration, normalize_serial, parse_timestamp, short
 from ct_cert_scanner.models import CertificateRecord, ProgressEvent
 
 USER_AGENT = f"ct-cert-scanner/{__version__} (certificate transparency review)"
@@ -87,6 +89,29 @@ def _sleep_default(seconds: float) -> None:
     time.sleep(seconds)
 
 
+def run_with_ticks(action, on_tick, interval: float = 2.0):
+    """Run ``action`` and call ``on_tick(elapsed)`` every ``interval`` seconds until it returns."""
+    started = time.monotonic()
+    outcome: dict[str, Any] = {}
+
+    def runner() -> None:
+        try:
+            outcome["value"] = action()
+        except Exception as exc:
+            outcome["exc"] = exc
+
+    thread = threading.Thread(target=runner, daemon=True)
+    thread.start()
+    while thread.is_alive():
+        thread.join(interval)
+        if thread.is_alive():
+            on_tick(time.monotonic() - started)
+    elapsed = time.monotonic() - started
+    if "exc" in outcome:
+        raise outcome["exc"]
+    return outcome.get("value"), elapsed
+
+
 def fetch_json(
     url: str,
     *,
@@ -100,15 +125,18 @@ def fetch_json(
     """GET a JSON document, retrying the timeouts and error pages crt.sh is known for."""
     last_error = "no response"
     for attempt in range(1, retries + 1):
+        attempt_label = f"{label} (attempt {attempt} of {retries})"
         on_progress(
             ProgressEvent(
                 phase="ct",
-                message=f"Requesting {label} (attempt {attempt} of {retries})",
+                message=f"Querying {attempt_label}",
                 completed=attempt - 1,
                 total=retries,
+                status="querying",
             )
         )
-        try:
+
+        def once() -> bytes:
             request = urllib.request.Request(
                 url,
                 headers={
@@ -117,7 +145,23 @@ def fetch_json(
                 },
             )
             with urlopen(request, timeout=timeout) as response:
-                raw = response.read()
+                return response.read()
+
+        started = time.monotonic()
+        try:
+            raw, elapsed = run_with_ticks(
+                once,
+                lambda waited, attempt_label=attempt_label, attempt=attempt: on_progress(
+                    ProgressEvent(
+                        phase="ct",
+                        message=f"Still waiting on {attempt_label} ({format_duration(waited)})",
+                        completed=attempt - 1,
+                        total=retries,
+                        elapsed_s=waited,
+                        status="waiting",
+                    )
+                ),
+            )
             if not raw or not raw.strip():
                 raise CtSourceError("empty response")
             try:
@@ -125,26 +169,41 @@ def fetch_json(
             except (UnicodeError, json.JSONDecodeError) as exc:
                 raise CtSourceError("response was not JSON") from exc
             rows = _coerce_json_rows(payload)
+            noun = "row" if len(rows) == 1 else "rows"
             on_progress(
                 ProgressEvent(
                     phase="ct",
-                    message=f"{label} returned {len(rows)} rows",
+                    message=f"{label} returned {len(rows)} {noun} in {format_duration(elapsed)}",
                     completed=attempt,
                     total=retries,
+                    elapsed_s=elapsed,
+                    status="result",
                 )
             )
             return rows
         except CtSourceError as exc:
             last_error = str(exc)
+            elapsed = time.monotonic() - started
+        except urllib.error.HTTPError as exc:
+            last_error = f"HTTP {exc.code} {exc.reason}".strip()
+            elapsed = time.monotonic() - started
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             reason = getattr(exc, "reason", None) or exc
             last_error = str(reason)
+            elapsed = time.monotonic() - started
         if attempt < retries:
             delay = min(20.0, 1.5 * (2 ** (attempt - 1)))
             on_progress(
                 ProgressEvent(
                     phase="ct",
-                    message=f"{label} failed ({last_error}). Retrying in {delay:.0f}s",
+                    message=(
+                        f"{attempt_label} failed after {format_duration(elapsed)}: {last_error}. "
+                        f"Retry {attempt + 1} of {retries} in {delay:.0f}s"
+                    ),
+                    completed=attempt,
+                    total=retries,
+                    status="retry",
+                    detail=last_error,
                 )
             )
             sleep(delay)
@@ -326,7 +385,7 @@ def lookup_certificates(
                 urlopen=opener,
                 sleep=sleeper,
                 on_progress=progress,
-                label=label,
+                label=f"crt.sh JSON for {label}",
             )
             rows.extend(found)
         except CtSourceError as exc:
@@ -365,11 +424,28 @@ def lookup_certificates(
         )
         try:
             query = postgres_query or query_crtsh_postgres
-            pg_rows = query(
-                domain,
-                limit=limit,
-                exclude_expired=exclude_expired,
-                timeout=timeout,
+            progress(
+                ProgressEvent(
+                    phase="ct",
+                    message=f"Querying crt.sh Postgres for {domain}",
+                    status="querying",
+                )
+            )
+            pg_rows, pg_elapsed = run_with_ticks(
+                lambda: query(
+                    domain,
+                    limit=limit,
+                    exclude_expired=exclude_expired,
+                    timeout=timeout,
+                ),
+                lambda waited: progress(
+                    ProgressEvent(
+                        phase="ct",
+                        message=f"Still waiting on crt.sh Postgres ({format_duration(waited)})",
+                        elapsed_s=waited,
+                        status="waiting",
+                    )
+                ),
             )
             # An empty answer after the JSON API failed is not evidence that the
             # domain has no certificates. The query can return nothing when the
@@ -379,7 +455,12 @@ def lookup_certificates(
                 progress(
                     ProgressEvent(
                         phase="ct",
-                        message="crt.sh Postgres returned no rows. Trying the next source.",
+                        message=(
+                            "crt.sh Postgres returned no rows in "
+                            f"{format_duration(pg_elapsed)}. Trying the next source."
+                        ),
+                        elapsed_s=pg_elapsed,
+                        status="result",
                     )
                 )
             else:
@@ -387,7 +468,9 @@ def lookup_certificates(
                     pg_rows, domain=domain, limit=limit
                 )
                 notes.append("crt.sh JSON failed (" + "; ".join(failures) + ").")
-                notes.append(f"Used the crt.sh Postgres fallback ({len(pg_rows)} rows).")
+                notes.append(
+                    f"Used the crt.sh Postgres fallback ({len(pg_rows)} rows in {format_duration(pg_elapsed)})."
+                )
                 progress(
                     ProgressEvent(
                         phase="ct",
@@ -404,15 +487,31 @@ def lookup_certificates(
             failures.append(f"crt.sh Postgres: {_brief_error(exc)}")
 
     if certspotter_fallback:
-        progress(ProgressEvent(phase="ct", message="Trying Cert Spotter."))
+        progress(
+            ProgressEvent(
+                phase="ct", message=f"Querying Cert Spotter for {domain}", status="querying"
+            )
+        )
         try:
             fetch = certspotter_fetch or fetch_certspotter
-            payload = fetch(domain, timeout=timeout, urlopen=opener)
+            payload, spot_elapsed = run_with_ticks(
+                lambda: fetch(domain, timeout=timeout, urlopen=opener),
+                lambda waited: progress(
+                    ProgressEvent(
+                        phase="ct",
+                        message=f"Still waiting on Cert Spotter ({format_duration(waited)})",
+                        elapsed_s=waited,
+                        status="waiting",
+                    )
+                ),
+            )
             spot_rows = certspotter_to_rows(payload)
             certificates, truncated = parse_certificate_rows(spot_rows, domain=domain, limit=limit)
             notes.append("crt.sh was unavailable (" + "; ".join(failures) + ").")
             notes.append(
-                "Used the Cert Spotter API. It often lists a smaller, mostly unexpired set."
+                "Used the Cert Spotter API "
+                f"({len(spot_rows)} rows in {format_duration(spot_elapsed)}). "
+                "It often lists a smaller, mostly unexpired set."
             )
             progress(
                 ProgressEvent(

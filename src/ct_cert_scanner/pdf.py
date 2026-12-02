@@ -92,7 +92,9 @@ def render_pdf_html(assessment: Assessment) -> str:
     {_stat("Expiring soon", summary["certificates_expiring"])}
     {_stat("Critical", summary["findings"]["critical"])}
     {_stat("High", summary["findings"]["high"])}
+    {_stat("PQC ready", summary.get("pqc_ready", 0))}
   </tr></table>
+  <p class="note">Post-quantum status is the TLS 1.3 key exchange only (hybrid groups such as X25519MLKEM768). Certificates remain classical RSA or ECDSA.</p>
   <p class="note">Window for “expiring soon” is {assessment.expiry_days} days.
   Grades: A no issues, B low, C medium, D high, F critical. Unreachable hosts are N/A and do not lower the grade.</p>
   {_notes(assessment)}
@@ -222,6 +224,14 @@ def _hosts(assessment: Assessment) -> str:
         weak = [name for item in host.protocols for name in item.get("weak") or []]
         if weak:
             lines.append(f"<p>Weak ciphers: {escape('; '.join(weak))}</p>")
+        pqc = host.pqc or {}
+        if pqc:
+            group = pqc.get("group") or (
+                "not negotiated" if pqc.get("supported") is False else "not tested"
+            )
+            lines.append(
+                f"<p>Post-quantum key exchange: {escape(str(group))}. Certificate remains classical.</p>"
+            )
         if host.status == "scanned" and host.checks:
             bits = [f"{name}: {value}" for name, value in host.checks.items()]
             lines.append(f"<p class='note'>{escape(' · '.join(bits))}</p>")

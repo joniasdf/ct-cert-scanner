@@ -17,6 +17,7 @@ from ct_cert_scanner.models import ScanOptions, validate_options
 from ct_cert_scanner.pdf import PdfError, render_pdf_bytes
 from ct_cert_scanner.report_html import render_html
 from ct_cert_scanner.report_markdown import render_markdown
+from ct_cert_scanner.web.basepath import BasePathMiddleware, configured_base_path, join_base
 from ct_cert_scanner.web.jobs import Job, JobStore, TooManyScans, job_public
 
 _ROOT = Path(__file__).resolve().parent
@@ -42,26 +43,31 @@ class ScanIn(BaseModel):
     expiry_days: int = 30
 
 
-def create_app(runner=None) -> FastAPI:
+def create_app(runner=None, base_path: str | None = None):
+    """Build the UI.
+
+    ``base_path=None`` reads ``CT_CERT_SCANNER_BASE_PATH``. Pass ``""`` to force
+    the site root even when that variable is set. The returned app accepts the
+    prefix both when a proxy strips it and when the prefix is still on the path.
+    """
+    configured = configured_base_path(base_path)
     app = FastAPI(title="ct-cert-scanner", docs_url=None, redoc_url=None)
     app.state.jobs = JobStore(runner=runner)
+    app.state.base_path = configured
     app.mount("/static", StaticFiles(directory=str(_ROOT / "static")), name="static")
 
     @app.get("/", response_class=HTMLResponse)
     def home(request: Request) -> HTMLResponse:
-        return _TEMPLATES.TemplateResponse(request, "home.html", {"request": request})
+        return _page(request, "home.html")
 
     @app.get("/scans/{scan_id}", response_class=HTMLResponse)
     def scan_page(request: Request, scan_id: str) -> HTMLResponse:
         job = _job_or_404(request, scan_id)
-        return _TEMPLATES.TemplateResponse(
+        return _page(
             request,
             "scan.html",
-            {
-                "request": request,
-                "scan_id": job.id,
-                "domain": job.options.get("domain", ""),
-            },
+            scan_id=job.id,
+            domain=job.options.get("domain", ""),
         )
 
     @app.post("/api/scans")
@@ -93,7 +99,7 @@ def create_app(runner=None) -> FastAPI:
             job = request.app.state.jobs.start(options)
         except TooManyScans as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        return {"id": job.id, "url": f"/scans/{job.id}"}
+        return {"id": job.id, "url": join_base(_request_base(request), f"/scans/{job.id}")}
 
     @app.get("/api/scans/{scan_id}")
     def scan_state(scan_id: str, request: Request) -> dict:
@@ -162,7 +168,17 @@ def create_app(runner=None) -> FastAPI:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
         return _download(body, "application/pdf", f"{_safe_name(job)}-tls-review.pdf")
 
-    return app
+    return BasePathMiddleware(app, configured)
+
+
+def _request_base(request: Request) -> str:
+    value = request.scope.get("ct_base_path") or ""
+    return value if isinstance(value, str) else ""
+
+
+def _page(request: Request, template: str, **extra) -> HTMLResponse:
+    context = {"request": request, "base_path": _request_base(request), **extra}
+    return _TEMPLATES.TemplateResponse(request, template, context)
 
 
 def _job_or_404(request: Request, scan_id: str) -> Job:

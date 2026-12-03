@@ -28,8 +28,12 @@
         <label>TLS timeout (s) <input name="network_timeout" type="number" min="2" max="60" value="8"></label>
         <label>TLS retries <input name="network_retries" type="number" min="0" max="5" value="0"></label>
         <label>Host timeout (s) <input name="host_timeout" type="number" min="10" max="600" value="{{ host_timeout }}"></label>
+        <label>Host deadline (s) <input name="host_deadline" type="number" min="30" max="7200" value="{{ host_deadline }}"></label>
+        <label>Scan deadline (s) <input name="scan_deadline" type="number" min="60" max="21600" value="{{ scan_deadline }}"></label>
         <label>Connect jitter <input name="connect_jitter" type="text" value="{{ connect_jitter }}" placeholder="0.5-10" spellcheck="false"></label>
+        <label>Probe jitter <input name="probe_jitter" type="text" value="{{ probe_jitter }}" placeholder="0.1-1" spellcheck="false"></label>
         <label>Connections per address <input name="per_ip_concurrency" type="number" min="1" max="20" value="{{ per_ip_concurrency }}"></label>
+        <label>Connection timeouts before skip <input name="connect_failures" type="number" min="1" max="20" value="{{ connect_failures }}"></label>
         <label class="check"><input name="exclude_expired" type="checkbox"> Skip expired certificates</label>
         <label class="check"><input name="ct_only" type="checkbox"> Certificates only, no TLS scans</label>
         <label class="check"><input name="full" type="checkbox"> Also test resumption and curves</label>

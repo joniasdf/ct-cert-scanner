@@ -5,8 +5,11 @@ including each cipher-suite probe and each retry. This module wraps that method,
 so the wait applies to every new connection rather than once per host. The
 OpenSSL post-quantum probe takes the same per-address slot.
 
-Waiting does not consume the per-host work budget. Time spent queued for that
-slot, and the random delay itself, are paused on the host clock.
+The random delay before the first connection of a host, and of each check
+batch, is longer than the delay before later probes on that same host. A
+wall-clock deadline and a run of connection timeouts both stop new sockets,
+including ones already queued, so a host that accepts TCP and never finishes
+TLS cannot keep the scan open.
 """
 
 from __future__ import annotations
@@ -66,6 +69,46 @@ def default_connect_jitter() -> str:
     return raw
 
 
+def default_probe_jitter() -> str:
+    """Shorter delay for later probes on a host. The environment overrides ``0.1-1``."""
+    raw = os.environ.get("CT_CERT_SCANNER_PROBE_JITTER", "").strip()
+    if not raw:
+        return "0.1-1"
+    try:
+        parse_jitter(raw)
+    except ValueError:
+        return "0.1-1"
+    return raw
+
+
+def default_host_deadline() -> int:
+    """Wall-clock seconds for one host, including waits. The environment overrides 600."""
+    return _env_int("CT_CERT_SCANNER_HOST_DEADLINE", 600, low=30, high=7200)
+
+
+def default_scan_deadline() -> int:
+    """Wall-clock seconds for the whole scan. The environment overrides 1800 (30 minutes)."""
+    return _env_int("CT_CERT_SCANNER_SCAN_DEADLINE", 1800, low=60, high=21600)
+
+
+def default_connect_failures() -> int:
+    """Consecutive connection timeouts before a host is stopped. The environment overrides 2."""
+    return _env_int("CT_CERT_SCANNER_CONNECT_FAILURES", 2, low=1, high=20)
+
+
+def _env_int(name: str, default: int, *, low: int, high: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    if not low <= value <= high:
+        return default
+    return value
+
+
 def default_per_ip_concurrency() -> int:
     """How many connections may be open to one address. The environment overrides 2."""
     raw = os.environ.get("CT_CERT_SCANNER_PER_IP_CONCURRENCY", "").strip()
@@ -110,18 +153,27 @@ def parse_jitter(value: str) -> tuple[float, float] | None:
     return (low, high)
 
 
-def describe_pacing(jitter: str, per_ip: int, host_timeout: int) -> str:
-    parsed = None
+def describe_pacing(
+    jitter: str,
+    probe_jitter: str,
+    per_ip: int,
+    host_timeout: int,
+    host_deadline: int,
+) -> str:
     try:
-        parsed = parse_jitter(jitter)
+        disabled = parse_jitter(jitter) is None and parse_jitter(probe_jitter) is None
     except ValueError:
-        parsed = None
-    if parsed is None:
+        disabled = False
+    if disabled:
         wait = "Connections are not delayed"
     else:
-        wait = f"Each new TLS connection waits {jitter} s"
+        wait = (
+            f"The first connection of each check waits {jitter} s; "
+            f"later probes on that host wait {probe_jitter} s"
+        )
     return (
-        f"Each host gets {host_timeout}s of TLS work, not counting connection waits. "
+        f"Each host gets {host_timeout}s of TLS work, not counting connection waits, "
+        f"and {host_deadline}s of wall-clock time including waits. "
         f"{wait}. At most {per_ip} connections are open to one address at a time."
     )
 
@@ -133,15 +185,19 @@ def pacing_note(options: dict[str, Any] | None) -> str | None:
     if "connect_jitter" not in options and "per_ip_concurrency" not in options:
         return None
     jitter = str(options.get("connect_jitter") or "0")
+    probe = str(options.get("probe_jitter") or jitter)
     per_ip = options.get("per_ip_concurrency") or 1
     try:
-        disabled = parse_jitter(jitter) is None
+        disabled = parse_jitter(jitter) is None and parse_jitter(probe) is None
     except ValueError:
         disabled = False
     if disabled:
         wait = "Connections were not delayed."
     else:
-        wait = f"Each new TLS connection waited a random {jitter} s."
+        wait = (
+            f"The first connection of each check waited {jitter} s; "
+            f"later probes on that host waited {probe} s."
+        )
     return f"{wait} At most {per_ip} connections were open to one address at a time."
 
 
@@ -188,39 +244,109 @@ class HostClock:
         return max(0.0, self.budget - self.work_elapsed())
 
 
+class HostStopped(Exception):
+    """New sockets to this host must not be opened."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+class _Gate:
+    def __init__(self, wall: float) -> None:
+        self.started = time.monotonic()
+        self.wall = wall
+        self.timeouts = 0
+        self.cancelled = False
+        self.reason = ""
+        self.fresh = True
+
+
 class ConnectPacer:
-    """Per-address connection slots and a random delay before each connection."""
+    """Per-address connection slots, two jitter ranges, and hard stop conditions."""
 
     def __init__(
         self,
         jitter: tuple[float, float] | None,
         per_ip: int,
+        probe_jitter: tuple[float, float] | None = None,
         on_wait: WaitFn | None = None,
         sleep: SleepFn | None = None,
         rng: random.Random | None = None,
+        host_deadline: float = 600,
+        connect_failures: int = 2,
+        scan_deadline_at: float | None = None,
     ) -> None:
         self._jitter = jitter
+        self._probe_jitter = jitter if probe_jitter is None else probe_jitter
         self._per_ip = max(1, per_ip)
         self._on_wait = on_wait
         self._sleep = sleep or time.sleep
         self._rng = rng or random.Random()
+        self._host_deadline = host_deadline
+        self._failures = max(1, connect_failures)
+        self.scan_deadline_at = scan_deadline_at
         self._lock = threading.Lock()
         self._sems: dict[str, threading.BoundedSemaphore] = {}
         self._permits: dict[int, threading.BoundedSemaphore] = {}
         self._clocks: dict[str, HostClock] = {}
+        self._gates: dict[str, _Gate] = {}
 
     def register(self, hostname: str, clock: HostClock) -> None:
         with self._lock:
             self._clocks[hostname] = clock
+            self._gates[hostname] = _Gate(self._host_deadline)
 
     def unregister(self, hostname: str) -> None:
         with self._lock:
             self._clocks.pop(hostname, None)
 
-    def sample_delay(self) -> float:
-        if self._jitter is None:
+    def begin_batch(self, hostname: str) -> None:
+        """The next connection to this host uses the longer jitter."""
+        gate = self._ensure(hostname)
+        with self._lock:
+            gate.fresh = True
+
+    def should_stop(self, hostname: str) -> bool:
+        reason = self._stop_reason(hostname)
+        if reason is None:
+            return False
+        self.cancel(hostname, reason)
+        return True
+
+    def reason(self, hostname: str) -> str:
+        with self._lock:
+            gate = self._gates.get(hostname)
+            if gate and gate.reason:
+                return gate.reason
+        return self._stop_reason(hostname) or "stopped"
+
+    def cancel(self, hostname: str, reason: str) -> None:
+        gate = self._ensure(hostname)
+        with self._lock:
+            gate.cancelled = True
+            if not gate.reason:
+                gate.reason = reason
+
+    def record_timeout(self, hostname: str) -> None:
+        gate = self._ensure(hostname)
+        with self._lock:
+            gate.timeouts += 1
+            count = gate.timeouts
+            limit = self._failures
+        if count >= limit:
+            self.cancel(hostname, f"{count} consecutive connection timeouts")
+
+    def record_success(self, hostname: str) -> None:
+        gate = self._ensure(hostname)
+        with self._lock:
+            gate.timeouts = 0
+
+    def sample_delay(self, kind: str = "connect") -> float:
+        span = self._jitter if kind == "connect" else self._probe_jitter
+        if span is None:
             return 0.0
-        low, high = self._jitter
+        low, high = span
         if high <= 0:
             return 0.0
         if low == high:
@@ -230,28 +356,85 @@ class ConnectPacer:
     def before_open(self, hostname: str, ip: str | None, owner: object) -> None:
         """Reserve one slot for ``ip``, then wait out the jitter. Holds the slot."""
         self.after_close(owner)
+        if self.should_stop(hostname):
+            raise HostStopped(self.reason(hostname))
         key = ip or hostname
         semaphore = self._semaphore(key)
         clock = self._clock(hostname)
-        if clock is not None:
-            clock.pause()
         acquired = False
         try:
-            semaphore.acquire()
+            while not semaphore.acquire(timeout=0.2):
+                if self.should_stop(hostname):
+                    raise HostStopped(self.reason(hostname))
             acquired = True
-            delay = self.sample_delay()
+            if self.should_stop(hostname):
+                raise HostStopped(self.reason(hostname))
+            kind = self._take_kind(hostname)
+            delay = self.sample_delay(kind)
             if delay > 0 and self._on_wait is not None:
                 self._on_wait(hostname, delay, ip)
             if delay > 0:
-                self._sleep(delay)
+                self._sleep_checked(delay, hostname, clock)
             with self._lock:
                 self._permits[id(owner)] = semaphore
             acquired = False
         finally:
-            if clock is not None:
-                clock.resume()
             if acquired:
                 semaphore.release()
+
+    def _ensure(self, hostname: str) -> _Gate:
+        with self._lock:
+            gate = self._gates.get(hostname)
+            if gate is None:
+                gate = _Gate(self._host_deadline)
+                self._gates[hostname] = gate
+            return gate
+
+    def _stop_reason(self, hostname: str) -> str | None:
+        if self.scan_deadline_at is not None and time.monotonic() >= self.scan_deadline_at:
+            return "scan deadline"
+        with self._lock:
+            gate = self._gates.get(hostname)
+            if gate is None:
+                return None
+            if gate.cancelled:
+                return gate.reason or "stopped"
+            if time.monotonic() - gate.started >= gate.wall:
+                return "host deadline"
+        return None
+
+    def _take_kind(self, hostname: str) -> str:
+        gate = self._ensure(hostname)
+        with self._lock:
+            if gate.fresh:
+                gate.fresh = False
+                return "connect"
+        return "probe"
+
+    def _sleep_checked(self, delay: float, hostname: str, clock: HostClock | None) -> None:
+        if self._sleep is not time.sleep:
+            if clock is not None:
+                clock.pause()
+            try:
+                self._sleep(delay)
+            finally:
+                if clock is not None:
+                    clock.resume()
+            return
+        end = time.monotonic() + delay
+        if clock is not None:
+            clock.pause()
+        try:
+            while True:
+                if self.should_stop(hostname):
+                    raise HostStopped(self.reason(hostname))
+                left = end - time.monotonic()
+                if left <= 0:
+                    return
+                time.sleep(min(0.1, left))
+        finally:
+            if clock is not None:
+                clock.resume()
 
     def after_close(self, owner: object) -> None:
         with self._lock:
@@ -293,16 +476,54 @@ def reset_pacer(token: Any) -> None:
     _current_pacer.reset(token)
 
 
+def _raise_stopped(connection: Any, reason: str) -> None:
+    from sslyze.errors import TlsHandshakeTimedOut
+
+    raise TlsHandshakeTimedOut(
+        server_location=connection._server_location,
+        network_configuration=connection._network_configuration,
+        error_message=f"Stopped ({reason}). No further connection was opened.",
+    )
+
+
+def paced_connect(original: Callable[..., Any], connection: Any, *args: Any, **kwargs: Any) -> Any:
+    """Count handshake timeouts and refuse new connections after the host is stopped."""
+
+    from sslyze.errors import ConnectionToServerTimedOut, TlsHandshakeTimedOut
+
+    location = connection._server_location
+    hostname = location.hostname
+    pacer = active_pacer(hostname)
+    if pacer is not None and pacer.should_stop(hostname):
+        _raise_stopped(connection, pacer.reason(hostname))
+    try:
+        result = original(connection, *args, **kwargs)
+    except HostStopped as exc:
+        _raise_stopped(connection, exc.reason)
+    except (TimeoutError, ConnectionToServerTimedOut, TlsHandshakeTimedOut):
+        if pacer is not None:
+            pacer.record_timeout(hostname)
+        raise
+    else:
+        if pacer is not None:
+            pacer.record_success(hostname)
+        return result
+
+
 def paced_pre_handshake(original: Callable[[Any], Any], connection: Any) -> Any:
     """Run sslyze's socket open after pacing, when a pacer is active."""
     location = connection._server_location
-    pacer = active_pacer(getattr(location, "hostname", None))
+    hostname = getattr(location, "hostname", None)
+    pacer = active_pacer(hostname)
     if pacer is None:
         return original(connection)
     ip = getattr(location, "ip_address", None)
-    pacer.before_open(location.hostname, None if ip is None else str(ip), connection)
     try:
+        pacer.before_open(hostname, None if ip is None else str(ip), connection)
         return original(connection)
+    except HostStopped as exc:
+        pacer.after_close(connection)
+        _raise_stopped(connection, exc.reason)
     except BaseException:
         pacer.after_close(connection)
         raise
@@ -328,6 +549,7 @@ def install_connection_pacing() -> None:
 
     original_pre = SslConnection._do_pre_handshake
     original_close = SslConnection.close
+    original_connect = SslConnection.connect
 
     def _do_pre_handshake(self: Any) -> Any:
         return paced_pre_handshake(original_pre, self)
@@ -335,6 +557,10 @@ def install_connection_pacing() -> None:
     def close(self: Any) -> Any:
         return paced_close(original_close, self)
 
+    def connect(self: Any, *args: Any, **kwargs: Any) -> Any:
+        return paced_connect(original_connect, self, *args, **kwargs)
+
     SslConnection._do_pre_handshake = _do_pre_handshake  # type: ignore[method-assign]
     SslConnection.close = close  # type: ignore[method-assign]
+    SslConnection.connect = connect  # type: ignore[method-assign]
     _patch_installed = True

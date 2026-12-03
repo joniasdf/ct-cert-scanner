@@ -30,6 +30,30 @@ def default_per_ip_concurrency() -> int:
     return _default()
 
 
+def default_probe_jitter() -> str:
+    from ct_cert_scanner.pace import default_probe_jitter as _default
+
+    return _default()
+
+
+def default_host_deadline() -> int:
+    from ct_cert_scanner.pace import default_host_deadline as _default
+
+    return _default()
+
+
+def default_scan_deadline() -> int:
+    from ct_cert_scanner.pace import default_scan_deadline as _default
+
+    return _default()
+
+
+def default_connect_failures() -> int:
+    from ct_cert_scanner.pace import default_connect_failures as _default
+
+    return _default()
+
+
 def default_host_timeout() -> int:
     """Seconds one host may take. ``CT_CERT_SCANNER_HOST_TIMEOUT`` overrides 120."""
     raw = os.environ.get("CT_CERT_SCANNER_HOST_TIMEOUT", "").strip()
@@ -70,13 +94,20 @@ class ScanOptions:
     network_retries: int = 0
     host_timeout: int = field(default_factory=default_host_timeout)
     connect_jitter: str = field(default_factory=default_connect_jitter)
+    probe_jitter: str = field(default_factory=default_probe_jitter)
     per_ip_concurrency: int = field(default_factory=default_per_ip_concurrency)
+    host_deadline: int = field(default_factory=default_host_deadline)
+    scan_deadline: int = field(default_factory=default_scan_deadline)
+    connect_failures: int = field(default_factory=default_connect_failures)
+    deadline_at: float | None = None
     full: bool = False
     ct_only: bool = False
     expiry_days: int = 30
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        data.pop("deadline_at", None)
+        return data
 
 
 def validate_options(options: ScanOptions) -> ScanOptions:
@@ -103,12 +134,19 @@ def validate_options(options: ScanOptions) -> ScanOptions:
         raise DomainError("Network retries must be between 0 and 5.")
     if not 10 <= options.host_timeout <= 600:
         raise DomainError("Host timeout must be between 10 and 600 seconds.")
+    if not 30 <= options.host_deadline <= 7200:
+        raise DomainError("Host deadline must be between 30 and 7200 seconds.")
+    if not 60 <= options.scan_deadline <= 21600:
+        raise DomainError("Scan deadline must be between 60 and 21600 seconds.")
+    if not 1 <= options.connect_failures <= 20:
+        raise DomainError("Consecutive connection timeouts must be between 1 and 20.")
     if not 1 <= options.per_ip_concurrency <= 20:
         raise DomainError("Per-address connection limit must be between 1 and 20.")
     try:
         from ct_cert_scanner.pace import parse_jitter
 
         parse_jitter(options.connect_jitter)
+        parse_jitter(options.probe_jitter)
     except ValueError as exc:
         raise DomainError(str(exc)) from exc
     if not 1 <= options.expiry_days <= 365:

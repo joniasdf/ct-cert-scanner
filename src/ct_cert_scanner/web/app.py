@@ -16,9 +16,13 @@ from pydantic import BaseModel, Field
 from ct_cert_scanner.domain import DomainError, normalize_domain
 from ct_cert_scanner.models import (
     ScanOptions,
+    default_connect_failures,
     default_connect_jitter,
+    default_host_deadline,
     default_host_timeout,
     default_per_ip_concurrency,
+    default_probe_jitter,
+    default_scan_deadline,
     validate_options,
 )
 from ct_cert_scanner.pdf import PdfError, render_pdf_bytes
@@ -47,7 +51,11 @@ class ScanIn(BaseModel):
     network_retries: int = 0
     host_timeout: int | None = None
     connect_jitter: str | None = None
+    probe_jitter: str | None = None
     per_ip_concurrency: int | None = None
+    host_deadline: int | None = None
+    scan_deadline: int | None = None
+    connect_failures: int | None = None
     full: bool = False
     ct_only: bool = False
     expiry_days: int = 30
@@ -76,7 +84,11 @@ def create_app(runner=None, base_path: str | None = None, data_dir=None):
             "home.html",
             host_timeout=default_host_timeout(),
             connect_jitter=default_connect_jitter(),
+            probe_jitter=default_probe_jitter(),
             per_ip_concurrency=default_per_ip_concurrency(),
+            host_deadline=default_host_deadline(),
+            scan_deadline=default_scan_deadline(),
+            connect_failures=default_connect_failures(),
         )
 
     @app.get("/scans/{scan_id}", response_class=HTMLResponse)
@@ -120,10 +132,30 @@ def create_app(runner=None, base_path: str | None = None, data_dir=None):
                         if payload.connect_jitter is not None
                         else default_connect_jitter()
                     ),
+                    probe_jitter=(
+                        payload.probe_jitter
+                        if payload.probe_jitter is not None
+                        else default_probe_jitter()
+                    ),
                     per_ip_concurrency=(
                         payload.per_ip_concurrency
                         if payload.per_ip_concurrency is not None
                         else default_per_ip_concurrency()
+                    ),
+                    host_deadline=(
+                        payload.host_deadline
+                        if payload.host_deadline is not None
+                        else default_host_deadline()
+                    ),
+                    scan_deadline=(
+                        payload.scan_deadline
+                        if payload.scan_deadline is not None
+                        else default_scan_deadline()
+                    ),
+                    connect_failures=(
+                        payload.connect_failures
+                        if payload.connect_failures is not None
+                        else default_connect_failures()
                     ),
                     full=payload.full,
                     ct_only=payload.ct_only,

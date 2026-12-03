@@ -158,9 +158,14 @@ def scan_hosts(
         return estimate_eta(time.monotonic() - scan_started, state["units"], units_total)
 
     install_connection_pacing()
+    deadline_at = options.deadline_at or (time.monotonic() + options.scan_deadline)
     pacer = ConnectPacer(
         jitter=parse_jitter(options.connect_jitter),
+        probe_jitter=parse_jitter(options.probe_jitter),
         per_ip=options.per_ip_concurrency,
+        host_deadline=options.host_deadline,
+        connect_failures=options.connect_failures,
+        scan_deadline_at=deadline_at,
         on_wait=lambda hostname, delay, ip: emit(
             f"Waiting {delay:.1f} s before connecting to {hostname}",
             phase="scan",
@@ -179,7 +184,11 @@ def scan_hosts(
         emit(
             f"Scanning {len(resolvable)} hosts on port {options.port}. "
             + describe_pacing(
-                options.connect_jitter, options.per_ip_concurrency, options.host_timeout
+                options.connect_jitter,
+                options.probe_jitter,
+                options.per_ip_concurrency,
+                options.host_timeout,
+                options.host_deadline,
             ),
             phase="scan",
             completed=hosts_done_box[0],
@@ -309,8 +318,16 @@ def _scan_one_host(
     try:
         groups = _command_groups(options.full)
         for index, (kind, commands, label) in enumerate(groups):
-            if clock.expired():
-                _mark_timeout(observation, options.host_timeout, _remaining_checks(groups, index))
+            if pacer is not None:
+                pacer.begin_batch(hostname)
+            if _host_stopped(clock, pacer, hostname):
+                reason = _stop_reason(clock, pacer, hostname)
+                _mark_timeout(
+                    observation,
+                    _stop_seconds(reason, options),
+                    _remaining_checks(groups, index),
+                    reason,
+                )
                 break
             group_started = time.monotonic()
             emit(
@@ -325,12 +342,20 @@ def _scan_one_host(
                 eta_s=current_eta(),
             )
             try:
-                grouped = _run_bounded([(hostname, location)], commands, options, clock)
+                grouped = _run_bounded(
+                    [(hostname, location)], commands, options, clock, pacer, hostname
+                )
             except Exception as exc:
                 _record_host_exception(observation, exc)
                 break
-            if grouped is None:
-                _mark_timeout(observation, options.host_timeout, _remaining_checks(groups, index))
+            if grouped is None or _host_stopped(clock, pacer, hostname):
+                reason = _stop_reason(clock, pacer, hostname)
+                _mark_timeout(
+                    observation,
+                    _stop_seconds(reason, options),
+                    _remaining_checks(groups, index),
+                    reason,
+                )
                 break
             got = grouped.get(hostname)
             if got is None:
@@ -390,6 +415,30 @@ def _scan_one_host(
     return observation
 
 
+def _host_stopped(clock: HostClock, pacer: ConnectPacer | None, hostname: str) -> bool:
+    if clock.expired():
+        return True
+    return pacer is not None and pacer.should_stop(hostname)
+
+
+def _stop_reason(clock: HostClock, pacer: ConnectPacer | None, hostname: str) -> str:
+    if pacer is not None and pacer.should_stop(hostname):
+        return pacer.reason(hostname)
+    if clock.expired():
+        return "host work budget"
+    return "stopped"
+
+
+def _stop_seconds(reason: str, options: ScanOptions) -> int:
+    if reason == "host work budget":
+        return options.host_timeout
+    if reason == "scan deadline":
+        return options.scan_deadline
+    if reason == "host deadline":
+        return options.host_deadline
+    return options.host_deadline
+
+
 def _probe_pqc(
     hostname: str,
     observation: HostObservation,
@@ -402,8 +451,11 @@ def _probe_pqc(
 ) -> None:
     if observation.status != "scanned":
         return
+    pacer = active_pacer(hostname)
+    if pacer is not None:
+        pacer.begin_batch(hostname)
     remaining = clock.remaining()
-    if clock.expired() or remaining <= 0:
+    if _host_stopped(clock, pacer, hostname) or remaining <= 0:
         observation.pqc = {
             "supported": None,
             "group": None,
@@ -423,7 +475,6 @@ def _probe_pqc(
         total=total,
         eta_s=current_eta(),
     )
-    pacer = active_pacer(hostname)
     try:
         if pacer is None:
             observation.pqc = probe_pqc(
@@ -460,9 +511,13 @@ def _run_bounded(
     commands: set[Any],
     options: ScanOptions,
     clock: HostClock,
+    pacer: ConnectPacer | None,
+    hostname: str,
 ) -> dict[str, HostObservation] | None:
-    """Run one sslyze group. None means the host's work budget elapsed."""
-    if clock.expired():
+    """Run one sslyze group. None means this host should be stopped."""
+    if _host_stopped(clock, pacer, hostname):
+        if pacer is not None:
+            pacer.cancel(hostname, _stop_reason(clock, pacer, hostname))
         return None
     box: dict[str, Any] = {}
 
@@ -475,7 +530,9 @@ def _run_bounded(
     thread = threading.Thread(target=work, name="sslyze-host", daemon=True)
     thread.start()
     while thread.is_alive():
-        if clock.expired():
+        if _host_stopped(clock, pacer, hostname):
+            if pacer is not None:
+                pacer.cancel(hostname, _stop_reason(clock, pacer, hostname))
             return None
         thread.join(0.05)
     if "error" in box:
@@ -546,10 +603,12 @@ def _has_review_data(observation: HostObservation) -> bool:
     return bool(checks.curves)
 
 
-def _mark_timeout(observation: HostObservation, seconds: int, skipped: list[str]) -> None:
+def _mark_timeout(
+    observation: HostObservation, seconds: int, skipped: list[str], reason: str
+) -> None:
     observation.skipped = list(skipped)
     unfinished = ", ".join(skipped) if skipped else "remaining checks"
-    observation.error = f"Stopped after {seconds}s. Not finished: {unfinished}."
+    observation.error = f"Stopped after {seconds}s ({reason}). Not finished: {unfinished}."
     if _has_review_data(observation):
         observation.status = "partial"
         return

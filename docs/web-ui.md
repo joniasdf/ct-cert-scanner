@@ -94,12 +94,17 @@ ct-cert-scanner serve --base-path /certs --data-dir /var/lib/ct-cert-scanner
 
 1. Enter a domain. A URL such as `https://example.com/path` is accepted and
    reduced to `example.com`.
-2. Open **Options** for the port, host cap, per-host timeout, connect jitter,
-   connections per address, expiry window, CT retries, and fallbacks. Defaults
-   match the CLI. Host timeout defaults to 120 seconds. Connect jitter
-   defaults to `0.5-10` (use `0` to disable it). Connections per address
-   default to 2. `CT_CERT_SCANNER_HOST_TIMEOUT`, `CT_CERT_SCANNER_CONNECT_JITTER`,
-   and `CT_CERT_SCANNER_PER_IP_CONCURRENCY` override those defaults.
+2. Open **Options** for the port, host cap, per-host timeout, host and scan
+   deadlines, connect and probe jitter, connections per address, expiry
+   window, CT retries, and fallbacks. Defaults match the CLI. Host timeout is
+   120 seconds of TLS work. The host deadline is 600 seconds of wall-clock
+   time, and the scan deadline is 1800 seconds. Connect jitter defaults to
+   `0.5-10` and probe jitter to `0.1-1` (`0` disables either). Connections
+   per address default to 2. The environment variables
+   `CT_CERT_SCANNER_HOST_TIMEOUT`, `CT_CERT_SCANNER_HOST_DEADLINE`,
+   `CT_CERT_SCANNER_SCAN_DEADLINE`, `CT_CERT_SCANNER_CONNECT_JITTER`,
+   `CT_CERT_SCANNER_PROBE_JITTER`, `CT_CERT_SCANNER_PER_IP_CONCURRENCY`, and
+   `CT_CERT_SCANNER_CONNECT_FAILURES` override those defaults.
 3. Submit. The browser opens `/scans/<id>` (or `/certs/scans/<id>` when a
    prefix is configured) and follows progress with a server-sent event stream:
    CT attempts, deduplicated certificate count, each host as it connects, and

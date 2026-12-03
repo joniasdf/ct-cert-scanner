@@ -258,15 +258,27 @@ kept. The host is marked partial, graded from what was collected, and counted
 in the overall grade. Names that do not resolve are listed separately and are
 not part of that grade.
 
-Before every new TLS connection, the scanner waits a random
-`--connect-jitter` (default `0.5-10` seconds, or `0` to turn it off). The
-wait is inside sslyze's connection setup, so it covers each cipher probe,
-each vulnerability check, each retry, and the post-quantum probe, not only
-the first connection to a host. Names that resolve to the same address share
-`--per-ip-concurrency` open connections (default 2). Those waits are logged
-(`Waiting 3.2 s before connecting to host`) and do not count toward the
-per-host work limit. The same values are stored with the scan and written
-into the report's options.
+Before a connection, the scanner waits a random delay so the scan does not
+look like a denial of service. `--connect-jitter` (default `0.5-10` seconds,
+or `0` to turn it off) applies between hosts and before the first connection
+of each host and of each check. Later probes on that same host use the
+shorter `--probe-jitter` (default `0.1-1` seconds). Waiting before every
+cipher probe made a single host take tens of minutes. Names that resolve to
+the same address share `--per-ip-concurrency` open connections (default 2).
+Each wait is logged (`Waiting 3.2 s before connecting to host`). The longer
+and shorter waits do not count toward `--host-timeout`, which is TLS work
+time only.
+
+A host also has a wall-clock `--host-deadline` (default 600 seconds, including
+waits and queueing). The whole scan has `--scan-deadline` (default 1800
+seconds, 30 minutes). Either one stops new connections, keeps whatever checks
+already finished, and the scan still ends as done. After
+`--connect-failures` consecutive connection timeouts (default 2), further
+sockets to that host are not opened. A server that accepts TCP and never
+finishes TLS cannot keep the scan running. `CT_CERT_SCANNER_CONNECT_JITTER`,
+`CT_CERT_SCANNER_PROBE_JITTER`, `CT_CERT_SCANNER_HOST_DEADLINE`,
+`CT_CERT_SCANNER_SCAN_DEADLINE`, and `CT_CERT_SCANNER_CONNECT_FAILURES`
+override the defaults. The same values are stored with the scan.
 
 ![Activity log for rapanen.fi, including the post-quantum probe](docs/images/ui-pqc-report.png)
 
@@ -327,8 +339,12 @@ PDF from the command-line run quoted above (4 pages).
 | `--network-timeout` | 8 | Seconds for one TLS connection. Not retried unless `--network-retries` is raised |
 | `--network-retries` | 0 | Extra attempts after a connection timeout |
 | `--host-timeout` | `CT_CERT_SCANNER_HOST_TIMEOUT`, or 120 | Seconds of TLS work for one host. Polite connection waits are not included. A slower host is marked `timeout` and the scan continues |
-| `--connect-jitter` | `CT_CERT_SCANNER_CONNECT_JITTER`, or `0.5-10` | Random delay before every new TLS connection, as `MIN-MAX` seconds. `0` disables it |
+| `--connect-jitter` | `CT_CERT_SCANNER_CONNECT_JITTER`, or `0.5-10` | Delay before the first connection of each host and each check, as `MIN-MAX` seconds. `0` disables it |
+| `--probe-jitter` | `CT_CERT_SCANNER_PROBE_JITTER`, or `0.1-1` | Shorter delay before later probes on the same host. `0` disables it |
 | `--per-ip-concurrency` | `CT_CERT_SCANNER_PER_IP_CONCURRENCY`, or 2 | Connections open at once to one resolved address. Names that share a firewall share this cap |
+| `--host-deadline` | `CT_CERT_SCANNER_HOST_DEADLINE`, or 600 | Wall-clock seconds for one host, including waits. New connections stop and partial results are kept |
+| `--scan-deadline` | `CT_CERT_SCANNER_SCAN_DEADLINE`, or 1800 | Wall-clock seconds for the whole scan. It always finishes |
+| `--connect-failures` | `CT_CERT_SCANNER_CONNECT_FAILURES`, or 2 | Consecutive connection timeouts before the rest of that host is skipped |
 | `--full` | off | Also test session resumption and elliptic curves |
 | `--ct-only` | off | Inventory only, no TLS scans |
 | `--json` `--html` `--markdown` `--pdf` |  | Write that report. `-` means stdout |

@@ -21,15 +21,20 @@ longer hold the rest of the scan. An exception while scanning one host is
 recorded on that host. The other hosts are still scanned, and the report is
 still written.
 
-Every new sslyze socket goes through `SslConnection._do_pre_handshake`. The
-scanner waits there, so each cipher probe, vulnerability check, and retry is
-delayed, not only the first connection to a host. The OpenSSL post-quantum
-probe uses the same wait and the same per-address slot. `--connect-jitter`
-is `MIN-MAX` seconds (default `0.5-10`, or `CT_CERT_SCANNER_CONNECT_JITTER`);
-`0` disables the delay. `--per-ip-concurrency` (default 2, or
-`CT_CERT_SCANNER_PER_IP_CONCURRENCY`) is how many connections may be open to
-one resolved address, including different hostnames that share a firewall.
-The live log records each wait.
+Every new sslyze socket goes through `SslConnection.connect`. The first
+connection of a host, and the first connection of each check, waits
+`--connect-jitter` (default `0.5-10` seconds). Later probes on that same host
+wait `--probe-jitter` (default `0.1-1` seconds). `0` disables either delay.
+`--per-ip-concurrency` (default 2) is how many connections may be open to one
+resolved address. The live log records each wait.
+
+`--host-timeout` is TLS work time and does not include those waits.
+`--host-deadline` (default 600 seconds) is wall-clock time and does include
+them. After `--connect-failures` consecutive connection timeouts (default 2),
+no further socket is opened to that host, including cipher probes that were
+still queued. `--scan-deadline` (default 1800 seconds) stops the whole scan.
+In every case the checks that already finished are kept and the scan ends
+as done.
 
 A host that does not resolve is a DNS failure. Those names are listed under
 "Not resolvable" and are not part of the grade. A host that resolves but

@@ -221,7 +221,29 @@ code { font-family: var(--mono); font-size: 0.92em; }
 }
 .log li { padding: 4px 0; border-bottom: 1px solid transparent; }
 .log time { color: var(--muted); margin-right: 8px; }
-#progress-panel.is-done .log { max-height: 160px; }
+#progress-panel.is-done .log { max-height: 220px; }
+.progress-meta { margin: 0 0 12px; color: var(--muted); font-family: var(--mono); font-size: 13px; }
+.live-hosts { margin: 0 0 14px; }
+.live-hosts table { width: 100%; border-collapse: collapse; }
+.live-hosts th, .live-hosts td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); font-size: 14px; }
+.live-hosts th { font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: var(--muted); }
+.activity { margin-top: 8px; }
+.activity summary { cursor: pointer; font-family: var(--serif); font-size: 20px; }
+.phase-pill {
+  display: inline-block;
+  min-width: 3.2em;
+  margin-right: 8px;
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.pill.pqc-ready { background: var(--good-bg); color: var(--good); }
+.pill.pqc-classical { background: #efe8dc; color: var(--ink); }
+.pill.pqc-unknown { background: var(--info-bg); color: var(--info); }
+.status-done, .status-resolved { color: var(--good); }
+.status-error, .status-dns_failure { color: var(--bad); }
+.status-scanning, .status-resolving, .status-connecting { color: var(--warn); }
 #report { margin-top: 12px; }
 .stamp {
   min-width: 92px;

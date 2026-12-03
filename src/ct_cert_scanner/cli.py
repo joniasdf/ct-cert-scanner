@@ -129,7 +129,7 @@ def _scan(argv: list[str]) -> int:
         return 2
 
     def on_progress(event) -> None:
-        if not parsed.quiet:
+        if not parsed.quiet and not event.quiet:
             print(f"→ {event.message}", file=sys.stderr)
 
     try:

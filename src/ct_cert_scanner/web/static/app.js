@@ -144,8 +144,7 @@ function subscribe(state) {
       }
       return;
     }
-    appendLog(event);
-    updateBar(event);
+    applyLiveEvent(event);
   };
   source.onerror = () => {
     if (closed) return;
@@ -159,8 +158,6 @@ async function poll(state) {
   try {
     const job = await fetchJson(withBase(`/api/scans/${state.id}`));
     paintLog(job.events || []);
-    const last = (job.events || []).at(-1);
-    if (last) updateBar(last);
     if (job.status === "done") {
       await showReport(state);
       return;
@@ -181,14 +178,8 @@ async function showReport(state) {
   state.report = report;
   document.getElementById("progress-panel").classList.add("is-done");
   document.getElementById("progress-phase").textContent = "Scan complete";
-  const log = document.getElementById("progress-log");
-  const toggle = document.getElementById("log-toggle");
-  log.hidden = true;
-  toggle.hidden = false;
-  toggle.addEventListener("click", () => {
-    log.hidden = !log.hidden;
-    toggle.textContent = log.hidden ? "Show log" : "Hide log";
-  });
+  const activity = document.getElementById("activity");
+  if (activity) activity.open = false;
   const bar = document.querySelector(".bar");
   bar.classList.remove("is-busy");
   bar.setAttribute("aria-valuenow", "100");
@@ -261,8 +252,8 @@ function renderReport(state) {
     el("div", { class: "table-wrap" }, [
       el("table", { class: "grid", id: "host-table" }, [
         el("thead", {}, [
-          el("tr", {}, ["Host", "Grade", "Certificate", "Expires", "Protocols", "Findings"].map((label, index) => {
-            const keys = ["host", "grade", "certificate", "expires", "protocols", "findings"];
+          el("tr", {}, ["Host", "Grade", "PQC", "Certificate", "Expires", "Protocols", "Findings"].map((label, index) => {
+            const keys = ["host", "grade", "pqc", "certificate", "expires", "protocols", "findings"];
             return el("th", { text: label, "data-sort": keys[index], scope: "col" });
           })),
         ]),
@@ -316,7 +307,7 @@ function redrawTables(state) {
   const body = document.getElementById("host-body");
   body.replaceChildren();
   if (!hosts.length) {
-    body.append(el("tr", {}, [el("td", { class: "empty", colspan: "6", text: "No hosts match this filter." })]));
+    body.append(el("tr", {}, [el("td", { class: "empty", colspan: "7", text: "No hosts match this filter." })]));
   }
   hosts.forEach((host) => {
     const cert = host.certificate || {};
@@ -328,13 +319,14 @@ function redrawTables(state) {
         el("button", { class: "expander", type: "button", text: host.hostname, "data-host": host.hostname }),
       ]),
       el("td", { class: `grade-${host.grade}`, text: host.grade }),
+      el("td", {}, [pqcBadge(host.pqc)]),
       el("td", { text: cert.common_name || host.status.replaceAll("_", " ") }),
       el("td", { text: cert.not_after ? cert.not_after.slice(0, 10) : "—" }),
       el("td", { text: protocols }),
       el("td", { text: String(findingCount) }),
     ]);
     const detail = el("tr", { class: "detail" }, [
-      el("td", { colspan: "6" }, [hostDetail(host)]),
+      el("td", { colspan: "7" }, [hostDetail(host)]),
     ]);
     detail.hidden = !state.expanded.has(host.hostname);
     row.querySelector("button").addEventListener("click", () => {
@@ -386,6 +378,7 @@ function hostDetail(host) {
     add("Names", (cert.dns_names || []).join(", "));
     add("Trust", cert.trusted ? `Trusted by ${(cert.trust_stores || []).join(", ")}` : "Not trusted");
     add("Hostname", cert.hostname_match ? "Matches this host" : "Does not match this host");
+  if (host.pqc) add("Post-quantum key exchange", host.pqc.detail || pqcText(host.pqc));
     add("Validation", cert.validation_error);
   }
   const protocols = el("div", {});
@@ -453,6 +446,7 @@ function cards(summary, expiryDays) {
     ["Critical", summary.findings.critical],
     ["High", summary.findings.high],
     ["Medium", summary.findings.medium],
+    ["PQC ready", summary.pqc_ready ?? 0],
   ];
   return el("section", { class: "cards" }, items.map(([label, value]) =>
     el("div", { class: "card" }, [el("span", { text: label }), el("strong", { text: String(value) })]),
@@ -490,6 +484,7 @@ function compareHost(a, b, sort) {
     if (sort.key === "grade") return GRADE_RANK[host.grade] ?? 9;
     if (sort.key === "expires") return host.certificate?.not_after || "9999";
     if (sort.key === "findings") return (host.findings || []).filter((item) => item.severity !== "info").length;
+    if (sort.key === "pqc") return pqcText(host.pqc);
     if (sort.key === "certificate") return host.certificate?.common_name || "";
     if (sort.key === "protocols") return (host.protocols || []).filter((item) => item.supported).map((item) => item.version).join(",");
     return host.hostname;
@@ -530,21 +525,107 @@ function syncChips(root, selector, attr, value) {
 
 function paintLog(events) {
   const log = document.getElementById("progress-log");
-  log.replaceChildren();
-  events.forEach((event) => appendLog(event));
-  const last = events.at(-1);
-  if (last) updateBar(last);
+  if (log) log.replaceChildren();
+  stateHostsClear();
+  events.forEach((event) => applyLiveEvent(event, false));
+  const count = document.getElementById("activity-count");
+  if (count && log) count.textContent = `(${log.children.length})`;
 }
 
-function appendLog(event) {
-  if (!event || event.phase === "eof") return;
+function applyLiveEvent(event, autoscroll = true) {
+  appendLog(event, autoscroll);
+  updateBar(event);
+  updateMeta(event);
+  updateLiveHost(event);
+}
+
+const liveHosts = new Map();
+
+function stateHostsClear() {
+  liveHosts.clear();
+  renderLiveHosts();
+}
+
+function updateLiveHost(event) {
+  if (!event || !event.hostname) return;
+  const row = liveHosts.get(event.hostname) || { hostname: event.hostname, status: "queued", detail: "", ip: "" };
+  if (event.status) row.status = event.status;
+  if (event.ip) row.ip = event.ip;
+  if (event.detail) row.detail = event.detail;
+  else if (event.message && !event.quiet) row.detail = event.message;
+  if (event.elapsed_s != null) row.elapsed = event.elapsed_s;
+  liveHosts.set(event.hostname, row);
+  renderLiveHosts();
+}
+
+function renderLiveHosts() {
+  const mount = document.getElementById("live-hosts");
+  if (!mount) return;
+  if (!liveHosts.size) {
+    mount.hidden = true;
+    mount.replaceChildren();
+    return;
+  }
+  mount.hidden = false;
+  const body = el("tbody", {});
+  for (const row of liveHosts.values()) {
+    body.append(el("tr", {}, [
+      el("td", { class: "nowrap", text: row.hostname }),
+      el("td", { class: `status-${row.status}`, text: String(row.status || "").replaceAll("_", " ") }),
+      el("td", { class: "nowrap", text: row.ip || "—" }),
+      el("td", { text: row.detail || "" }),
+    ]));
+  }
+  mount.replaceChildren(el("table", {}, [
+    el("thead", {}, [el("tr", {}, ["Host", "State", "Address", "Activity"].map((label) => el("th", { text: label })))]),
+    body,
+  ]));
+}
+
+function updateMeta(event) {
+  const meta = document.getElementById("progress-meta");
+  if (!meta || !event) return;
+  const bits = [];
+  if (event.hosts_total) bits.push(`${event.hosts_done || 0}/${event.hosts_total} hosts`);
+  if (event.eta_s) bits.push(`about ${formatDuration(event.eta_s)} left`);
+  if (!bits.length && event.message) bits.push(event.message);
+  if (bits.length) meta.textContent = bits.join(" · ");
+}
+
+function formatDuration(seconds) {
+  const total = Math.max(0, Math.round(Number(seconds) || 0));
+  if (total < 60) return `${total}s`;
+  const minutes = Math.floor(total / 60);
+  return `${minutes}m ${String(total % 60).padStart(2, "0")}s`;
+}
+
+function pqcText(result) {
+  if (!result || result.supported == null) return "not tested";
+  return result.supported ? (result.group || "hybrid") : "classical only";
+}
+
+function pqcBadge(result) {
+  const text = pqcText(result);
+  const kind = !result || result.supported == null ? "pqc-unknown" : result.supported ? "pqc-ready" : "pqc-classical";
+  return el("span", { class: `pill ${kind}`, text });
+}
+
+function appendLog(event, autoscroll = true) {
+  if (!event || event.phase === "eof" || event.quiet) return;
   const log = document.getElementById("progress-log");
   if (!log) return;
   const time = event.ts ? event.ts.slice(11, 19) : "";
-  log.append(el("li", {}, [time ? el("time", { text: time }) : null, event.message || ""]));
-  log.scrollTop = log.scrollHeight;
+  const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 48;
+  log.append(el("li", {}, [
+    time ? el("time", { text: time }) : null,
+    el("span", { class: "phase-pill", text: event.phase || "" }),
+    event.message || "",
+  ]));
+  if (autoscroll && nearBottom) log.scrollTop = log.scrollHeight;
+  const count = document.getElementById("activity-count");
+  if (count) count.textContent = `(${log.children.length})`;
   const phase = document.getElementById("progress-phase");
-  if (phase && event.message) phase.textContent = event.message;
+  if (phase && event.message && !event.quiet) phase.textContent = event.message;
 }
 
 function updateBar(event) {

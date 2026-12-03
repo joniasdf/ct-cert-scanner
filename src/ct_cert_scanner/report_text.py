@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from ct_cert_scanner.formatting import plural
 from ct_cert_scanner.models import SEVERITY_ORDER, Assessment
+from ct_cert_scanner.pqc import pqc_label
 
 
 class _Paint:
@@ -114,6 +115,11 @@ def render_text(assessment: Assessment, *, color: bool = False) -> str:
     for host in assessment.hosts:
         lines.extend(_host_block(host, paint))
 
+    lines.append(
+        "  Post-quantum key exchange: "
+        f"{summary.get('pqc_ready', 0)} ready, {summary.get('pqc_classical', 0)} classical only. "
+        "Certificates themselves stay RSA or ECDSA."
+    )
     counts = summary["findings"]
     tally = ", ".join(
         f"{counts[severity]} {severity}" for severity in SEVERITY_ORDER if severity != "info"
@@ -169,6 +175,9 @@ def _host_block(host, paint: _Paint) -> list[str]:
     weak = [name for item in host.protocols for name in (item.get("weak") or [])]
     if weak:
         lines.append("    Weak ciphers " + "; ".join(weak[:6]))
+    if host.pqc:
+        lines.append(f"    PQC exchange  {pqc_label(host.pqc)}")
+        lines.append(f"                 {host.pqc.get('detail', '')}")
     if host.checks:
         lines.append(
             "    Checks       "

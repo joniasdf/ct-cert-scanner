@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Callable
 from typing import Any
 
 from ct_cert_scanner.ciphers import weak_cipher_reason
 from ct_cert_scanner.domain import hostname_matches
-from ct_cert_scanner.formatting import ensure_utc, short
+from ct_cert_scanner.formatting import ensure_utc, estimate_eta, format_duration, short
 from ct_cert_scanner.models import (
     CertificateObservation,
     CheckObservation,
@@ -17,6 +18,7 @@ from ct_cert_scanner.models import (
     ProtocolObservation,
     ScanOptions,
 )
+from ct_cert_scanner.pqc import pqc_label, probe_pqc
 
 ProgressFn = Callable[[ProgressEvent], None]
 
@@ -48,48 +50,305 @@ def scan_hosts(
         module="sslyze.plugins.certificate_info.trust_stores.trust_store",
     )
 
-    from sslyze import Scanner, ServerNetworkConfiguration, ServerNetworkLocation, ServerScanRequest
+    from sslyze import ServerNetworkLocation
     from sslyze.errors import ServerHostnameCouldNotBeResolved
-    from sslyze.scanner.scanner_observer import ScannerObserver
 
     total = len(hostnames)
     prepared: dict[str, HostObservation] = {}
-    requests: list[Any] = []
-    commands = _scan_commands(options.full)
-    completed = 0
-    lock = threading.Lock()
+    resolvable: list[tuple[str, Any]] = []
+    hosts_done = 0
+    state = {"units": 0}
 
-    def emit(message: str, hostname: str | None, done: int) -> None:
+    def emit(message: str, **kwargs: Any) -> None:
         progress(
             ProgressEvent(
-                phase="scan",
                 message=message,
-                completed=done,
-                total=total,
-                hostname=hostname,
+                hosts_done=kwargs.pop("hosts_done", hosts_done),
+                hosts_total=total,
+                **kwargs,
             )
         )
 
     for hostname in hostnames:
+        emit(
+            f"Queued {hostname}",
+            phase="dns",
+            hostname=hostname,
+            status="queued",
+            completed=hosts_done,
+            total=total,
+        )
+        emit(
+            f"Resolving {hostname}",
+            phase="dns",
+            hostname=hostname,
+            status="resolving",
+            detail="DNS lookup",
+            completed=hosts_done,
+            total=total,
+        )
         try:
             location = ServerNetworkLocation(hostname=hostname, port=options.port)
         except ServerHostnameCouldNotBeResolved:
             prepared[hostname] = _unreachable(
                 hostname, options.port, "dns_failure", "Name did not resolve"
             )
-            completed += 1
-            emit(f"{hostname} did not resolve", hostname, completed)
+            hosts_done += 1
+            emit(
+                f"{hostname} did not resolve",
+                phase="dns",
+                hostname=hostname,
+                status="dns_failure",
+                detail="no address",
+                completed=hosts_done,
+                total=total,
+            )
             continue
         except Exception as exc:
-            prepared[hostname] = _unreachable(
-                hostname,
-                options.port,
-                "dns_failure",
-                short(str(exc), 240) or "Name could not be resolved",
+            detail = short(str(exc), 240) or "Name could not be resolved"
+            prepared[hostname] = _unreachable(hostname, options.port, "dns_failure", detail)
+            hosts_done += 1
+            emit(
+                f"{hostname} could not be resolved: {detail}",
+                phase="dns",
+                hostname=hostname,
+                status="dns_failure",
+                detail=detail,
+                completed=hosts_done,
+                total=total,
             )
-            completed += 1
-            emit(f"{hostname} could not be resolved", hostname, completed)
             continue
+        ip_address = getattr(location, "ip_address", None)
+        emit(
+            f"Resolved {hostname} to {ip_address}",
+            phase="dns",
+            hostname=hostname,
+            status="resolved",
+            detail=str(ip_address or ""),
+            ip=ip_address,
+            completed=hosts_done,
+            total=total,
+        )
+        resolvable.append((hostname, location))
+
+    groups = _command_groups(options.full)
+    observations = {
+        host: HostObservation(
+            hostname=host,
+            port=options.port,
+            status="scanned",
+            ip_address=getattr(loc, "ip_address", None),
+        )
+        for host, loc in resolvable
+    }
+    failed: set[str] = set()
+    units_total = max(len(resolvable) * (len(groups) + 1), 1)
+    scan_started = time.monotonic()
+
+    def current_eta() -> float | None:
+        return estimate_eta(time.monotonic() - scan_started, state["units"], units_total)
+
+    if resolvable:
+        emit(
+            f"Scanning {len(resolvable)} hosts on port {options.port}",
+            phase="scan",
+            completed=hosts_done,
+            total=total,
+            eta_s=None,
+        )
+
+    for _index, (kind, commands, label) in enumerate(groups):
+        active = [(host, loc) for host, loc in resolvable if host not in failed]
+        if not active:
+            break
+        for host, loc in active:
+            emit(
+                f"{host}: running {label}",
+                phase="scan",
+                hostname=host,
+                status="scanning",
+                detail=label,
+                ip=getattr(loc, "ip_address", None),
+                completed=hosts_done,
+                total=total,
+                eta_s=current_eta(),
+            )
+        group_started = time.monotonic()
+        stop = threading.Event()
+
+        def beat(
+            active: list[tuple[str, Any]] = active,
+            label: str = label,
+            stop: threading.Event = stop,
+            group_started: float = group_started,
+        ) -> None:
+            while not stop.wait(2.0):
+                elapsed = time.monotonic() - group_started
+                for host, loc in active:
+                    if host in failed:
+                        continue
+                    emit(
+                        f"{host}: still running {label} ({format_duration(elapsed)})",
+                        phase="scan",
+                        hostname=host,
+                        status="scanning",
+                        detail=f"{label} · {format_duration(elapsed)}",
+                        ip=getattr(loc, "ip_address", None),
+                        elapsed_s=elapsed,
+                        quiet=True,
+                        completed=hosts_done,
+                        total=total,
+                        eta_s=current_eta(),
+                    )
+
+        beater = threading.Thread(target=beat, daemon=True)
+        beater.start()
+        try:
+            grouped = _run_command_group(active, commands, options)
+        finally:
+            stop.set()
+            beater.join(timeout=1)
+        for hostname, observation in grouped.items():
+            state["units"] += 1
+            if observation.status != "scanned":
+                failed.add(hostname)
+                if (
+                    observations[hostname].certificate is None
+                    and not observations[hostname].protocols
+                ):
+                    observations[hostname] = observation
+                else:
+                    observations[hostname].command_errors.append(
+                        observation.error or f"{label} failed"
+                    )
+                emit(
+                    f"{hostname}: {label} failed ({observation.error or 'connection failed'})",
+                    phase="scan",
+                    hostname=hostname,
+                    status="error",
+                    detail=observation.error or "connection failed",
+                    ip=observations[hostname].ip_address,
+                    completed=hosts_done,
+                    total=total,
+                    eta_s=current_eta(),
+                )
+                continue
+            _merge_observation(observations[hostname], observation)
+            summary = _summarize_group(kind, observation)
+            emit(
+                f"{hostname}: {summary}",
+                phase="scan",
+                hostname=hostname,
+                status="scanning",
+                detail=summary,
+                ip=observations[hostname].ip_address,
+                elapsed_s=time.monotonic() - group_started,
+                completed=hosts_done,
+                total=total,
+                eta_s=current_eta(),
+            )
+
+    for hostname, _location in resolvable:
+        observation = observations[hostname]
+        if hostname in failed and observation.status != "scanned":
+            hosts_done += 1
+            emit(
+                f"{hostname} could not be scanned",
+                phase="scan",
+                hostname=hostname,
+                status="error",
+                detail=observation.error or "connection failed",
+                ip=observation.ip_address,
+                completed=hosts_done,
+                total=total,
+            )
+            continue
+        state["units"] += 1
+        emit(
+            f"{hostname}: checking hybrid post-quantum key exchange",
+            phase="pqc",
+            hostname=hostname,
+            status="scanning",
+            detail="PQC key exchange",
+            ip=observation.ip_address,
+            completed=hosts_done,
+            total=total,
+            eta_s=current_eta(),
+        )
+        pqc = probe_pqc(hostname, options.port, timeout=max(8, options.network_timeout + 4))
+        observation.pqc = pqc
+        hosts_done += 1
+        emit(
+            f"{hostname}: post-quantum key exchange {pqc_label(pqc)}",
+            phase="pqc",
+            hostname=hostname,
+            status="done",
+            detail=pqc.get("detail") or pqc_label(pqc),
+            ip=observation.ip_address,
+            completed=hosts_done,
+            total=total,
+            eta_s=current_eta(),
+        )
+
+    ordered: list[HostObservation] = []
+    for hostname in hostnames:
+        if hostname in observations:
+            ordered.append(observations[hostname])
+        elif hostname in prepared:
+            ordered.append(prepared[hostname])
+        else:
+            ordered.append(
+                _unreachable(
+                    hostname, options.port, "connectivity_error", "Scan produced no result"
+                )
+            )
+    return ordered
+
+
+def _command_groups(full: bool) -> list[tuple[str, set[Any], str]]:
+    from sslyze import ScanCommand
+
+    cipher = {
+        ScanCommand.SSL_2_0_CIPHER_SUITES,
+        ScanCommand.SSL_3_0_CIPHER_SUITES,
+        ScanCommand.TLS_1_0_CIPHER_SUITES,
+        ScanCommand.TLS_1_1_CIPHER_SUITES,
+        ScanCommand.TLS_1_2_CIPHER_SUITES,
+        ScanCommand.TLS_1_3_CIPHER_SUITES,
+    }
+    vulns = {
+        ScanCommand.TLS_COMPRESSION,
+        ScanCommand.HEARTBLEED,
+        ScanCommand.ROBOT,
+        ScanCommand.OPENSSL_CCS_INJECTION,
+        ScanCommand.SESSION_RENEGOTIATION,
+        ScanCommand.HTTP_HEADERS,
+        ScanCommand.TLS_FALLBACK_SCSV,
+        ScanCommand.TLS_EXTENDED_MASTER_SECRET,
+        ScanCommand.TLS_1_3_EARLY_DATA,
+    }
+    if full:
+        vulns.add(ScanCommand.SESSION_RESUMPTION)
+        vulns.add(ScanCommand.ELLIPTIC_CURVES)
+    return [
+        ("certificate", {ScanCommand.CERTIFICATE_INFO}, "certificate info"),
+        ("ciphers", cipher, "TLS versions and cipher suites"),
+        ("vulns", vulns, "Heartbleed, ROBOT, CCS, compression, renegotiation, and HSTS"),
+    ]
+
+
+def _run_command_group(
+    active: list[tuple[str, Any]],
+    commands: set[Any],
+    options: ScanOptions,
+) -> dict[str, HostObservation]:
+    from sslyze import Scanner, ServerNetworkConfiguration, ServerScanRequest
+    from sslyze.scanner.scanner_observer import ScannerObserver
+
+    if not active:
+        return {}
+    requests = []
+    for _hostname, location in active:
         network = ServerNetworkConfiguration(
             tls_server_name_indication=location.hostname,
             network_timeout=options.network_timeout,
@@ -103,92 +362,100 @@ def scan_hosts(
             )
         )
 
-    if not requests:
-        return [prepared[name] for name in hostnames]
-
     class _Observer(ScannerObserver):
         def server_connectivity_test_error(
             self, server_scan_request: Any, connectivity_error: Any
         ) -> None:
-            host = server_scan_request.server_location.hostname
-            emit(f"Could not connect to {host}", host, completed)
+            return None
 
         def server_connectivity_test_completed(
             self, server_scan_request: Any, connectivity_result: Any
         ) -> None:
-            host = server_scan_request.server_location.hostname
-            emit(f"Connected to {host}, running TLS checks", host, completed)
+            return None
 
         def server_scan_completed(self, server_scan_result: Any) -> None:
-            nonlocal completed
-            with lock:
-                completed += 1
-                done = completed
-            host = server_scan_result.server_location.hostname
-            emit(f"Finished {host}", host, done)
+            return None
 
         def all_server_scans_completed(self) -> None:
             return None
 
-    progress(
-        ProgressEvent(
-            phase="scan",
-            message=f"Scanning {len(requests)} hosts on port {options.port}",
-            completed=completed,
-            total=total,
-        )
-    )
     scanner = Scanner(
         per_server_concurrent_connections_limit=options.per_server_connections,
         concurrent_server_scans_limit=options.concurrency,
         observers=[_Observer()],
     )
     scanner.queue_scans(requests)
-    scanned: dict[str, HostObservation] = {}
+    found: dict[str, HostObservation] = {}
     for result in scanner.get_results():
         observation = _observation_from_result(result, options.port)
-        scanned[observation.hostname] = observation
-
-    ordered: list[HostObservation] = []
-    for hostname in hostnames:
-        if hostname in scanned:
-            ordered.append(scanned[hostname])
-        elif hostname in prepared:
-            ordered.append(prepared[hostname])
-        else:
-            ordered.append(
-                _unreachable(
-                    hostname, options.port, "connectivity_error", "Scan produced no result"
-                )
+        found[observation.hostname] = observation
+    for hostname, location in active:
+        if hostname not in found:
+            found[hostname] = _unreachable(
+                hostname, options.port, "connectivity_error", "Scan produced no result"
             )
-    return ordered
+            found[hostname].ip_address = getattr(location, "ip_address", None)
+    return found
 
 
-def _scan_commands(full: bool) -> set[Any]:
-    from sslyze import ScanCommand
+def _merge_observation(base: HostObservation, extra: HostObservation) -> None:
+    if extra.ip_address:
+        base.ip_address = extra.ip_address
+    if extra.certificate is not None:
+        base.certificate = extra.certificate
+    base.protocols.extend(extra.protocols)
+    for name in (
+        "heartbleed",
+        "robot",
+        "ccs_injection",
+        "compression",
+        "secure_renegotiation",
+        "client_renegotiation_dos",
+        "fallback_scsv",
+        "ems",
+        "early_data",
+        "hsts_present",
+        "hsts_max_age",
+        "hsts_include_subdomains",
+        "hsts_preload",
+        "http_error",
+        "session_resumption",
+    ):
+        value = getattr(extra.checks, name)
+        if value is not None:
+            setattr(base.checks, name, value)
+    if extra.checks.curves:
+        base.checks.curves = list(extra.checks.curves)
+    base.command_errors.extend(extra.command_errors)
 
-    commands = {
-        ScanCommand.CERTIFICATE_INFO,
-        ScanCommand.SSL_2_0_CIPHER_SUITES,
-        ScanCommand.SSL_3_0_CIPHER_SUITES,
-        ScanCommand.TLS_1_0_CIPHER_SUITES,
-        ScanCommand.TLS_1_1_CIPHER_SUITES,
-        ScanCommand.TLS_1_2_CIPHER_SUITES,
-        ScanCommand.TLS_1_3_CIPHER_SUITES,
-        ScanCommand.TLS_COMPRESSION,
-        ScanCommand.HEARTBLEED,
-        ScanCommand.ROBOT,
-        ScanCommand.OPENSSL_CCS_INJECTION,
-        ScanCommand.SESSION_RENEGOTIATION,
-        ScanCommand.HTTP_HEADERS,
-        ScanCommand.TLS_FALLBACK_SCSV,
-        ScanCommand.TLS_EXTENDED_MASTER_SECRET,
-        ScanCommand.TLS_1_3_EARLY_DATA,
-    }
-    if full:
-        commands.add(ScanCommand.SESSION_RESUMPTION)
-        commands.add(ScanCommand.ELLIPTIC_CURVES)
-    return commands
+
+def _summarize_group(kind: str, observation: HostObservation) -> str:
+    if observation.status != "scanned":
+        return observation.error or "did not complete"
+    if kind == "certificate":
+        cert = observation.certificate
+        if cert is None:
+            return "no certificate returned"
+        end = cert.not_after.strftime("%Y-%m-%d") if cert.not_after else "an unknown date"
+        trust = "trusted" if cert.trusted else "not trusted"
+        match = "hostname matches" if cert.hostname_match else "hostname does not match"
+        return f"{cert.key or 'key unknown'}, {trust}, {match}, not after {end}"
+    if kind == "ciphers":
+        supported = [item for item in observation.protocols if item.supported]
+        if not supported:
+            return "no TLS version accepted"
+        bits = [f"{item.version} ({len(item.suites)})" for item in supported]
+        weak = sum(len(item.weak) for item in observation.protocols)
+        weak_text = "no weak ciphers" if not weak else f"{weak} weak cipher suites"
+        return ", ".join(bits) + "; " + weak_text
+    lines = observation.checks.summary_lines()
+    parts = [
+        f"Heartbleed {lines.get('heartbleed', 'n/a')}",
+        f"ROBOT {lines.get('robot', 'n/a')}",
+        f"CCS {lines.get('ccs_injection', 'n/a')}",
+        f"HSTS {lines.get('hsts', 'n/a')}",
+    ]
+    return " · ".join(parts)
 
 
 def _unreachable(hostname: str, port: int, status: str, error: str) -> HostObservation:

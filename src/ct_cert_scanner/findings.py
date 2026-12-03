@@ -346,6 +346,7 @@ def finalize_host(obs: HostObservation, now: datetime, expiry_days: int) -> Host
         protocols=protocols,
         checks=obs.checks.summary_lines(),
         command_errors=list(obs.command_errors),
+        pqc=obs.pqc,
     )
 
 

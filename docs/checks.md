@@ -3,6 +3,10 @@
 Scans use sslyze's Python API (6.3.x). The scanner does not shell out to the
 `sslyze` command. Hosts are scanned together, with `--concurrency` servers at
 once (default 6) and `--connections` parallel connections per server (default 4).
+The TLS checks run in three groups (certificate, protocols and ciphers, then
+vulnerability and HTTP checks) so the live log can report each group as it
+finishes. The hybrid post-quantum probe is a separate OpenSSL 3.5+
+`s_client` connection after those groups. It does not change the grade.
 A connection waits `--network-timeout` seconds (default 8) and is retried
 `--network-retries` times (default 2).
 
@@ -26,6 +30,7 @@ is grade `N/A` and does not change the overall grade.
 | Early data | `tls_1_3_early_data` | 0-RTT accepted. Low, because of replay |
 | HSTS | `http_headers` | Missing `Strict-Transport-Security`, or `max-age` under 180 days |
 | Resumption and curves | `session_resumption`, `elliptic_curves` | Only with `--full` |
+| Post-quantum key exchange | OpenSSL 3.5+ `s_client -tls1_3 -groups` | Hybrid groups only (`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, and a Kyber hybrid if that OpenSSL still lists it). A completed handshake means the host negotiated one of those groups. This does not change the grade. The certificate is still classical. |
 
 Weak suites are anonymous or export ciphers, NULL, RC4, RC2, DES, 3DES, IDEA,
 SEED, Kerberos suites, MD5, and symmetric keys under 128 bits. The match uses

@@ -21,8 +21,12 @@
     <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
       <span id="progress-bar"></span>
     </div>
-    <button id="log-toggle" class="ghost" type="button" hidden>Show log</button>
-    <ol id="progress-log" class="log" aria-live="polite"></ol>
+    <p id="progress-meta" class="progress-meta">Waiting to start</p>
+    <div id="live-hosts" class="table-wrap live-hosts" hidden></div>
+    <details id="activity" class="activity" open>
+      <summary>Activity <span id="activity-count"></span></summary>
+      <ol id="progress-log" class="log" aria-live="polite"></ol>
+    </details>
   </section>
   <p id="scan-error" class="banner" role="alert" hidden></p>
   <section id="report" hidden></section>

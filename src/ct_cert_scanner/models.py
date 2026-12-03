@@ -227,6 +227,7 @@ class HostObservation:
     protocols: list[ProtocolObservation] = field(default_factory=list)
     checks: CheckObservation = field(default_factory=CheckObservation)
     command_errors: list[str] = field(default_factory=list)
+    pqc: dict[str, Any] | None = None
 
 
 @dataclass
@@ -263,6 +264,7 @@ class HostReport:
     protocols: list[dict[str, Any]]
     checks: dict[str, str]
     command_errors: list[str]
+    pqc: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -277,6 +279,7 @@ class HostReport:
             "protocols": self.protocols,
             "checks": self.checks,
             "command_errors": list(self.command_errors),
+            "pqc": self.pqc,
         }
 
 
@@ -287,18 +290,35 @@ class ProgressEvent:
     completed: int = 0
     total: int = 0
     hostname: str | None = None
+    status: str | None = None
+    detail: str | None = None
+    ip: str | None = None
+    elapsed_s: float | None = None
+    eta_s: float | None = None
+    hosts_done: int | None = None
+    hosts_total: int | None = None
+    quiet: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         from ct_cert_scanner.formatting import utcnow
 
-        return {
+        payload: dict[str, Any] = {
             "ts": isoformat(utcnow()),
             "phase": self.phase,
             "message": self.message,
             "completed": self.completed,
             "total": self.total,
             "hostname": self.hostname,
+            "status": self.status,
+            "detail": self.detail,
+            "ip": self.ip,
+            "elapsed_s": None if self.elapsed_s is None else round(self.elapsed_s, 1),
+            "eta_s": None if self.eta_s is None else round(self.eta_s, 1),
+            "hosts_done": self.hosts_done,
+            "hosts_total": self.hosts_total,
+            "quiet": self.quiet,
         }
+        return payload
 
 
 SEVERITY_ORDER = ("critical", "high", "medium", "low", "info")
@@ -397,6 +417,15 @@ class Assessment:
             "wildcard_count": sum(1 for note in self.names if note.kind == "wildcard"),
             "ignored_count": sum(1 for note in self.names if note.kind == "ignored"),
             "capped_count": sum(1 for note in self.names if note.kind == "capped"),
+            "pqc_ready": sum(1 for host in scanned if (host.pqc or {}).get("supported") is True),
+            "pqc_classical": sum(
+                1 for host in scanned if (host.pqc or {}).get("supported") is False
+            ),
+            "pqc_untested": sum(
+                1
+                for host in scanned
+                if host.pqc is None or (host.pqc or {}).get("supported") is None
+            ),
         }
 
     def to_dict(self) -> dict[str, Any]:
@@ -454,6 +483,7 @@ class Assessment:
                 protocols=list(item.get("protocols") or []),
                 checks=dict(item.get("checks") or {}),
                 command_errors=list(item.get("command_errors") or []),
+                pqc=item.get("pqc") if isinstance(item.get("pqc"), dict) else None,
             )
             for item in data.get("hosts") or []
         ]

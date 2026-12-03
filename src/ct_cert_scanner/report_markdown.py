@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from ct_cert_scanner.models import Assessment
+from ct_cert_scanner.pqc import pqc_label
 
 
 def render_markdown(assessment: Assessment) -> str:
@@ -24,6 +25,11 @@ def render_markdown(assessment: Assessment) -> str:
         f"- Hosts: {summary['hosts_scanned']} scanned, {summary['hosts_failed']} unreachable"
     )
     findings = summary["findings"]
+    lines.append(
+        "- Post-quantum key exchange: "
+        f"{summary.get('pqc_ready', 0)} hosts ready, {summary.get('pqc_classical', 0)} classical only. "
+        "This is the TLS key exchange, not the certificate."
+    )
     lines.append(
         "- Findings: "
         + ", ".join(f"{findings[name]} {name}" for name in ("critical", "high", "medium", "low"))
@@ -90,6 +96,10 @@ def render_markdown(assessment: Assessment) -> str:
         weak = [name for item in host.protocols for name in item.get("weak") or []]
         if weak:
             lines.append(f"- Weak ciphers: {', '.join(weak)}")
+        if host.pqc:
+            lines.append(
+                f"- Post-quantum key exchange: {pqc_label(host.pqc)}. {host.pqc.get('detail', '')}"
+            )
         if host.checks:
             lines.append(
                 "- Checks: " + "; ".join(f"{name} = {value}" for name, value in host.checks.items())

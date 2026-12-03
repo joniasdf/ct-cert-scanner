@@ -129,3 +129,21 @@ def short(text: str | None, limit: int = 180) -> str:
 def plural(count: int, singular: str, plural_form: str | None = None) -> str:
     word = singular if count == 1 else (plural_form or singular + "s")
     return f"{count} {word}"
+
+
+def format_duration(seconds: float | None) -> str:
+    """Short elapsed or remaining time, such as ``12s`` or ``1m 05s``."""
+    if seconds is None:
+        return ""
+    total = max(0, int(round(seconds)))
+    if total < 60:
+        return f"{total}s"
+    minutes, secs = divmod(total, 60)
+    return f"{minutes}m {secs:02d}s"
+
+
+def estimate_eta(elapsed_s: float, done: int, total: int) -> float | None:
+    """Linear ETA once some work has finished and some remains."""
+    if done <= 0 or total <= done or elapsed_s <= 0:
+        return None
+    return elapsed_s / done * (total - done)

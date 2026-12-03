@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import Any
 
 from ct_cert_scanner.ct import lookup_certificates
 from ct_cert_scanner.domain import build_scan_plan
 from ct_cert_scanner.findings import finalize_host
-from ct_cert_scanner.formatting import utcnow
+from ct_cert_scanner.formatting import short, utcnow
 from ct_cert_scanner.models import (
     GRADE_ORDER,
     Assessment,
+    HostReport,
     ProgressEvent,
     ScanOptions,
     validate_options,
@@ -64,9 +66,16 @@ def run_assessment(
         observations = scan_hosts(plan.targets, options, on_progress=progress)
 
     finished = utcnow()
-    hosts = [
-        finalize_host(observation, finished, options.expiry_days) for observation in observations
-    ]
+    hosts = []
+    for observation in observations:
+        try:
+            hosts.append(finalize_host(observation, finished, options.expiry_days))
+        except Exception as exc:
+            hosts.append(
+                _host_record_failed(
+                    observation, f"Could not record this host ({short(str(exc), 200)})"
+                )
+            )
     hosts.sort(key=lambda host: (GRADE_ORDER.index(host.grade), host.hostname))
     notes = list(lookup.notes)
     if lookup.truncated:
@@ -97,4 +106,15 @@ def run_assessment(
         expiry_days=options.expiry_days,
         options=options.to_dict(),
         ct_truncated=lookup.truncated,
+    )
+
+
+def _host_record_failed(observation: Any, message: str) -> HostReport:
+    return HostReport(
+        hostname=getattr(observation, "hostname", "") or "",
+        port=int(getattr(observation, "port", None) or 443),
+        status="connectivity_error",
+        grade="N/A",
+        error=message,
+        ip_address=getattr(observation, "ip_address", None),
     )

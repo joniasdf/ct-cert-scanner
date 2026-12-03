@@ -94,8 +94,9 @@ ct-cert-scanner serve --base-path /certs --data-dir /var/lib/ct-cert-scanner
 
 1. Enter a domain. A URL such as `https://example.com/path` is accepted and
    reduced to `example.com`.
-2. Open **Options** for the port, host cap, expiry window, CT retries, and
-   fallbacks. Defaults match the CLI.
+2. Open **Options** for the port, host cap, per-host timeout, expiry window,
+   CT retries, and fallbacks. Defaults match the CLI. Host timeout defaults
+   to 120 seconds, or `CT_CERT_SCANNER_HOST_TIMEOUT` when that is set.
 3. Submit. The browser opens `/scans/<id>` (or `/certs/scans/<id>` when a
    prefix is configured) and follows progress with a server-sent event stream:
    CT attempts, deduplicated certificate count, each host as it connects, and
@@ -104,8 +105,17 @@ ct-cert-scanner serve --base-path /certs --data-dir /var/lib/ct-cert-scanner
    wait has lasted, DNS results, and each TLS check. A per-host table updates
    in place. The activity log is timestamped, collapsible, and kept with the
    saved scan, so opening a finished scan still shows the timeline.
-5. When the scan completes, the same page becomes the report. The log
-   collapses; open Activity to read it again.
+5. Finished hosts show their grade in the live table, and in a short results
+   table, while other hosts are still running. Every 15 seconds the log says
+   which hosts are still in progress. The event stream also sends a comment
+   heartbeat every 15 seconds so a proxy does not treat a quiet host as a
+   dead connection.
+6. If the stream drops, the page reconnects and keeps polling
+   `GET /api/scans/<id>`. It loads the report when the saved scan is `done`.
+   It says "scan failed" only when the backend status is `error`.
+7. When the scan completes, the same page becomes the report. The log
+   collapses; open Activity to read it again. Refreshing a finished scan
+   renders the report again, including its timeline.
 
 The report has:
 

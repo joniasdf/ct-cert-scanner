@@ -147,7 +147,8 @@ def _host_block(host, paint: _Paint) -> list[str]:
     lines = ["", header]
     if host.error and host.status != "scanned":
         lines.append(f"    {host.error}")
-        return lines
+        if not host.certificate and not host.protocols:
+            return lines
     cert = host.certificate or {}
     if cert:
         window = _window(cert)

@@ -69,7 +69,8 @@ function formPayload(form) {
     concurrency: number("concurrency", 6),
     per_server_connections: number("per_server_connections", 4),
     network_timeout: number("network_timeout", 8),
-    network_retries: number("network_retries", 2),
+    network_retries: number("network_retries", 0),
+    host_timeout: number("host_timeout", 120),
     exclude_expired: checked("exclude_expired"),
     ct_only: checked("ct_only"),
     full: checked("full"),
@@ -95,86 +96,156 @@ function bootScan() {
   load(state);
 }
 
+function streamRecovery(signal, job) {
+  if (signal === "sse-error" || signal === "poll-error") {
+    return { action: "reconnect", failed: false };
+  }
+  if (!job) return { action: "reconnect", failed: false };
+  if (job.status === "error") {
+    return { action: "fail", failed: true, message: job.error || "Scan failed." };
+  }
+  if (job.status === "done") return { action: "report", failed: false };
+  return { action: "wait", failed: false };
+}
+
 async function load(state) {
   try {
     const job = await fetchJson(withBase(`/api/scans/${state.id}`));
-    if (job.status === "done") {
-      paintLog(job.events || []);
+    const decision = streamRecovery("poll-ok", job);
+    paintLog(job.events || []);
+    if (decision.action === "report") {
       await showReport(state);
       return;
     }
-    if (job.status === "error") {
-      paintLog(job.events || []);
-      fail(job.error || "Scan failed.");
+    if (decision.action === "fail") {
+      fail(state, decision.message);
       return;
     }
     subscribe(state);
   } catch (exc) {
-    fail(exc.message || "This scan is not on this server.");
+    if (String(exc.message || "").includes("not on this server")) {
+      fail(state, exc.message);
+      return;
+    }
+    const phase = document.getElementById("progress-phase");
+    if (phase) phase.textContent = "Reconnecting";
+    subscribe(state);
   }
 }
 
 function subscribe(state) {
-  let source;
-  let closed = false;
-  try {
-    source = new EventSource(withBase(`/api/scans/${state.id}/events`));
-  } catch (_exc) {
-    poll(state);
-    return;
-  }
-  source.onmessage = async (message) => {
-    let event;
+  let source = null;
+  let attempt = 0;
+  function connect() {
+    if (state.reportShown || state.failed) return;
     try {
-      event = JSON.parse(message.data);
+      source = new EventSource(withBase(`/api/scans/${state.id}/events`));
     } catch (_exc) {
+      state.sseAlive = false;
+      ensurePoll(state);
       return;
     }
-    if (event.phase === "eof") {
-      closed = true;
-      source.close();
-      if (event.message === "error") {
-        fail(event.error || "Scan failed.");
+    source.onmessage = async (message) => {
+      state.sseAlive = true;
+      attempt = 0;
+      const eventId = Number(message.lastEventId);
+      if (Number.isFinite(eventId)) {
+        if (state.lastEventId != null && eventId <= state.lastEventId) return;
+        state.lastEventId = eventId;
+      }
+      let event;
+      try {
+        event = JSON.parse(message.data);
+      } catch (_exc) {
         return;
       }
-      try {
-        await showReport(state);
-      } catch (exc) {
-        fail(exc.message || "Could not load the report.");
+      if (event.phase === "eof") {
+        state.sseAlive = false;
+        source.close();
+        let job = null;
+        try {
+          job = await fetchJson(withBase(`/api/scans/${state.id}`));
+        } catch (_exc) {
+          job = event.message === "error" ? { status: "error", error: event.error } : { status: "running" };
+        }
+        const decision = streamRecovery("sse-eof", job);
+        if (decision.action === "fail") {
+          paintLog(job.events || []);
+          fail(state, decision.message);
+          return;
+        }
+        if (decision.action === "report") {
+          if (job.events) paintLog(job.events);
+          await showReport(state);
+          return;
+        }
+        window.setTimeout(connect, 1000);
+        ensurePoll(state);
+        return;
       }
-      return;
-    }
-    applyLiveEvent(event);
-  };
-  source.onerror = () => {
-    if (closed) return;
-    closed = true;
-    source.close();
-    poll(state);
-  };
+      applyLiveEvent(event);
+    };
+    source.onerror = () => {
+      if (state.reportShown || state.failed) return;
+      state.sseAlive = false;
+      source.close();
+      attempt += 1;
+      const decision = streamRecovery("sse-error", null);
+      if (decision.action !== "reconnect") return;
+      const phase = document.getElementById("progress-phase");
+      if (phase && !state.reportShown) phase.textContent = "Reconnecting";
+      window.setTimeout(connect, Math.min(5000, 400 * attempt));
+      ensurePoll(state);
+    };
+  }
+  connect();
+  ensurePoll(state);
+}
+
+function ensurePoll(state) {
+  if (state.polling) return;
+  state.polling = true;
+  poll(state);
 }
 
 async function poll(state) {
+  if (state.reportShown || state.failed) return;
   try {
     const job = await fetchJson(withBase(`/api/scans/${state.id}`));
-    paintLog(job.events || []);
-    if (job.status === "done") {
+    const decision = streamRecovery("poll-ok", job);
+    if (!state.sseAlive) paintLog(job.events || []);
+    if (decision.action === "report") {
       await showReport(state);
       return;
     }
-    if (job.status === "error") {
-      fail(job.error || "Scan failed.");
+    if (decision.action === "fail") {
+      paintLog(job.events || []);
+      fail(state, decision.message);
       return;
     }
-    window.setTimeout(() => poll(state), 1000);
-  } catch (exc) {
-    fail(exc.message || "This scan is not on this server.");
+  } catch (_exc) {
+    streamRecovery("poll-error", null);
+    const phase = document.getElementById("progress-phase");
+    if (phase && !state.reportShown) phase.textContent = "Reconnecting";
+  }
+  if (!state.reportShown && !state.failed) {
+    window.setTimeout(() => poll(state), 2000);
   }
 }
 
 async function showReport(state) {
-  if (state.reportShown) return;
-  const report = await fetchJson(withBase(`/api/scans/${state.id}/report`));
+  if (state.reportShown || state.showing) return;
+  state.showing = true;
+  let report;
+  try {
+    report = await fetchJson(withBase(`/api/scans/${state.id}/report`));
+  } catch (_exc) {
+    state.showing = false;
+    const phase = document.getElementById("progress-phase");
+    if (phase) phase.textContent = "Reconnecting";
+    ensurePoll(state);
+    return;
+  }
   state.report = report;
   document.getElementById("progress-panel").classList.add("is-done");
   document.getElementById("progress-phase").textContent = "Scan complete";
@@ -186,6 +257,7 @@ async function showReport(state) {
   document.getElementById("progress-bar").style.width = "100%";
   const mount = document.getElementById("report");
   mount.hidden = false;
+  mount.dataset.full = "1";
   mount.replaceChildren(renderReport(state));
   mount.querySelector("#filter-query").addEventListener("input", (event) => {
     state.query = event.target.value.trim().toLowerCase();
@@ -548,14 +620,28 @@ function stateHostsClear() {
 
 function updateLiveHost(event) {
   if (!event || !event.hostname) return;
-  const row = liveHosts.get(event.hostname) || { hostname: event.hostname, status: "queued", detail: "", ip: "" };
+  const row = liveHosts.get(event.hostname) || {
+    hostname: event.hostname,
+    status: "queued",
+    detail: "",
+    ip: "",
+    grade: "",
+  };
   if (event.status) row.status = event.status;
   if (event.ip) row.ip = event.ip;
   if (event.detail) row.detail = event.detail;
   else if (event.message && !event.quiet) row.detail = event.message;
   if (event.elapsed_s != null) row.elapsed = event.elapsed_s;
+  if (event.result) {
+    row.grade = event.result.grade || row.grade;
+    if (event.result.error) row.detail = event.result.error;
+    row.result = event.result;
+  }
   liveHosts.set(event.hostname, row);
   renderLiveHosts();
+  if (event.result && ["done", "timeout", "error", "dns_failure", "connectivity_error"].includes(event.status)) {
+    renderPartialHost(row);
+  }
 }
 
 function renderLiveHosts() {
@@ -572,14 +658,53 @@ function renderLiveHosts() {
     body.append(el("tr", {}, [
       el("td", { class: "nowrap", text: row.hostname }),
       el("td", { class: `status-${row.status}`, text: String(row.status || "").replaceAll("_", " ") }),
+      el("td", { text: row.grade || "—" }),
       el("td", { class: "nowrap", text: row.ip || "—" }),
       el("td", { text: row.detail || "" }),
     ]));
   }
   mount.replaceChildren(el("table", {}, [
-    el("thead", {}, [el("tr", {}, ["Host", "State", "Address", "Activity"].map((label) => el("th", { text: label })))]),
+    el("thead", {}, [el("tr", {}, ["Host", "State", "Grade", "Address", "Activity"].map((label) => el("th", { text: label })))]),
     body,
   ]));
+}
+
+function renderPartialHost(row) {
+  const mount = document.getElementById("report");
+  if (!mount || mount.dataset.full === "1") return;
+  mount.hidden = false;
+  let table = mount.querySelector("#partial-hosts");
+  if (!table) {
+    mount.replaceChildren(
+      el("h2", { text: "Finished hosts" }),
+      el("p", { class: "muted", text: "These hosts are done. The full report appears when the scan finishes." }),
+      el("div", { class: "table-wrap" }, [
+        el("table", { class: "grid", id: "partial-hosts" }, [
+          el("thead", {}, [el("tr", {}, ["Host", "Grade", "Status", "Result"].map((label) => el("th", { text: label })))]),
+          el("tbody", {}),
+        ]),
+      ]),
+    );
+    table = mount.querySelector("#partial-hosts");
+  }
+  const body = table.querySelector("tbody");
+  let existing = body.querySelector(`tr[data-host="${cssEscape(row.hostname)}"]`);
+  const cells = [
+    el("td", { text: row.hostname }),
+    el("td", { text: row.grade || "—" }),
+    el("td", { text: String(row.status || "").replaceAll("_", " ") }),
+    el("td", { text: row.detail || "" }),
+  ];
+  if (!existing) {
+    existing = el("tr", { "data-host": row.hostname });
+    body.append(existing);
+  }
+  existing.replaceChildren(...cells);
+}
+
+function cssEscape(value) {
+  if (window.CSS && CSS.escape) return CSS.escape(value);
+  return String(value).replace(/"/g, "");
 }
 
 function updateMeta(event) {
@@ -652,7 +777,8 @@ function updateBar(event) {
   }
 }
 
-function fail(message) {
+function fail(state, message) {
+  if (state) state.failed = true;
   const banner = document.getElementById("scan-error");
   if (banner) {
     banner.hidden = false;

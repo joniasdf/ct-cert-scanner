@@ -55,6 +55,15 @@ def build_findings(obs: HostObservation, now: datetime, expiry_days: int) -> lis
                 obs.error or "No DNS answer, so there was nothing to scan.",
             )
         ]
+    if obs.status == "timeout":
+        return [
+            Finding(
+                "info",
+                "timeout",
+                "Host scan timed out",
+                obs.error or "The host did not finish within the per-host time limit.",
+            )
+        ]
     if obs.status != "scanned":
         return [
             Finding(

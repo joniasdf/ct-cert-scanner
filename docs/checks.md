@@ -3,16 +3,25 @@
 Scans use sslyze's Python API (6.3.x). The scanner does not shell out to the
 `sslyze` command. Hosts are scanned together, with `--concurrency` servers at
 once (default 6) and `--connections` parallel connections per server (default 4).
-The TLS checks run in three groups (certificate, protocols and ciphers, then
-vulnerability and HTTP checks) so the live log can report each group as it
-finishes. The hybrid post-quantum probe is a separate OpenSSL 3.5+
-`s_client` connection after those groups. It does not change the grade.
-A connection waits `--network-timeout` seconds (default 8) and is retried
-`--network-retries` times (default 2).
+Each host is scanned on its own, up to `--concurrency` hosts at once (default 6).
+The TLS checks still run in three groups (certificate, protocols and ciphers, then
+vulnerability and HTTP checks). The hybrid post-quantum probe is a separate
+OpenSSL 3.5+ `s_client` connection after those groups. It does not change the grade.
+A connection waits `--network-timeout` seconds (default 8) and is not retried
+unless `--network-retries` is raised (default 0).
+
+One host has a deadline of `--host-timeout` seconds (default 120, or
+`CT_CERT_SCANNER_HOST_TIMEOUT`). When that deadline passes, the host is
+recorded as `timeout` and the scan moves on. If the first check cannot
+complete a handshake (a timeout or other connectivity failure), later sslyze
+commands for that host are skipped instead of each waiting out their own
+timeout. A tarpitting server can no longer hold the rest of the scan.
+An exception while scanning one host is recorded on that host. The other
+hosts are still scanned, and the report is still written.
 
 A host that does not resolve is reported as a DNS failure. A host that resolves
-but never completes a handshake is reported as a connectivity error. Either one
-is grade `N/A` and does not change the overall grade.
+but never completes a handshake is a connectivity error or a timeout. Those
+hosts are grade `N/A` and do not change the overall grade.
 
 ## Checks
 

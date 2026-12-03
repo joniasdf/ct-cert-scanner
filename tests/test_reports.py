@@ -120,10 +120,55 @@ def test_text_markdown_and_html_mention_the_domain():
     assert "gone.example.com" in html
 
 
+def test_partial_results_count_and_dns_failures_do_not():
+    assessment = sample()
+    partial = HostReport(
+        hostname="slow.example.com",
+        port=443,
+        status="partial",
+        grade="B",
+        error="Stopped after 120s. Not finished: Heartbleed, ROBOT, CCS, compression, renegotiation, and HSTS.",
+        ip_address="203.0.113.4",
+        findings=[
+            Finding("low", "hsts_missing", "HSTS is not set", "No header."),
+            Finding(
+                "info", "partial", "Scan stopped before every check finished", "Not finished: HSTS."
+            ),
+        ],
+        certificate={"common_name": "slow.example.com", "key": "RSA 2048", "trusted": True},
+        protocols=[
+            {
+                "version": "TLS 1.3",
+                "supported": True,
+                "suites": ["TLS_AES_128_GCM_SHA256"],
+                "weak": [],
+            }
+        ],
+        checks={"heartbleed": "not vulnerable"},
+        command_errors=[],
+        skipped=[
+            "Heartbleed, ROBOT, CCS, compression, renegotiation, and HSTS",
+            "post-quantum key exchange",
+        ],
+    )
+    assessment.hosts.append(partial)
+    summary = assessment.summary()
+    assert summary["overall_grade"] == "B"
+    assert summary["hosts_scanned"] == 2
+    assert summary["hosts_partial"] == 1
+    assert summary["hosts_unresolved"] == 1
+    text = render_text(assessment, color=False)
+    assert "Not resolvable" in text
+    assert "gone.example.com" in text.split("Not resolvable", 1)[1]
+    assert "slow.example.com" in text.split("Not resolvable", 1)[0]
+    assert "partial" in text
+
+
 def test_summary_grades_ignore_unreachable_hosts():
     summary = sample().summary()
     assert summary["overall_grade"] == "B"
-    assert summary["hosts_failed"] == 1
+    assert summary["hosts_failed"] == 0
+    assert summary["hosts_unresolved"] == 1
     assert summary["certificates_expired"] == 1
     assert summary["certificates_expiring"] == 1
     payload = sample().to_dict()

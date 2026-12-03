@@ -10,18 +10,37 @@ OpenSSL 3.5+ `s_client` connection after those groups. It does not change the gr
 A connection waits `--network-timeout` seconds (default 8) and is not retried
 unless `--network-retries` is raised (default 0).
 
-One host has a deadline of `--host-timeout` seconds (default 120, or
-`CT_CERT_SCANNER_HOST_TIMEOUT`). When that deadline passes, the host is
-recorded as `timeout` and the scan moves on. If the first check cannot
-complete a handshake (a timeout or other connectivity failure), later sslyze
-commands for that host are skipped instead of each waiting out their own
-timeout. A tarpitting server can no longer hold the rest of the scan.
-An exception while scanning one host is recorded on that host. The other
-hosts are still scanned, and the report is still written.
+One host has a work budget of `--host-timeout` seconds (default 120, or
+`CT_CERT_SCANNER_HOST_TIMEOUT`). When that budget passes, the host is
+recorded as `timeout` and the scan moves on. Time spent waiting for a free
+per-address slot, and the random connect delay, does not consume the budget.
+If the first check cannot complete a handshake (a timeout or other
+connectivity failure), later sslyze commands for that host are skipped
+instead of each waiting out their own timeout. A tarpitting server can no
+longer hold the rest of the scan. An exception while scanning one host is
+recorded on that host. The other hosts are still scanned, and the report is
+still written.
 
-A host that does not resolve is reported as a DNS failure. A host that resolves
-but never completes a handshake is a connectivity error or a timeout. Those
-hosts are grade `N/A` and do not change the overall grade.
+Every new sslyze socket goes through `SslConnection._do_pre_handshake`. The
+scanner waits there, so each cipher probe, vulnerability check, and retry is
+delayed, not only the first connection to a host. The OpenSSL post-quantum
+probe uses the same wait and the same per-address slot. `--connect-jitter`
+is `MIN-MAX` seconds (default `0.5-10`, or `CT_CERT_SCANNER_CONNECT_JITTER`);
+`0` disables the delay. `--per-ip-concurrency` (default 2, or
+`CT_CERT_SCANNER_PER_IP_CONCURRENCY`) is how many connections may be open to
+one resolved address, including different hostnames that share a firewall.
+The live log records each wait.
+
+A host that does not resolve is a DNS failure. Those names are listed under
+"Not resolvable" and are not part of the grade. A host that resolves but
+never completes a handshake is a connectivity error or a timeout with no TLS
+data. Those are grade `N/A`.
+
+If the per-host budget runs out after some checks have finished, the host is
+`partial`. The certificate, protocols, and other completed checks are kept
+and graded. The report names the checks that did not finish. Partial hosts
+count as scanned and their letter is included in the overall grade, with a
+partial marker so the letter is not read as a complete review.
 
 ## Checks
 

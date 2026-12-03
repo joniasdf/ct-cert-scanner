@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from ct_cert_scanner.formatting import plural
 from ct_cert_scanner.models import SEVERITY_ORDER, Assessment
+from ct_cert_scanner.pace import pacing_note
 from ct_cert_scanner.pqc import pqc_label
 
 
@@ -110,10 +111,21 @@ def render_text(assessment: Assessment, *, color: bool = False) -> str:
 
     lines.append("")
     lines.append("TLS review")
-    if not assessment.hosts:
+    note = pacing_note(assessment.options)
+    if note:
+        lines.append(f"  {note}")
+    graded = [host for host in assessment.hosts if host.status != "dns_failure"]
+    unresolved = [host for host in assessment.hosts if host.status == "dns_failure"]
+    if not graded:
         lines.append("  No hosts were scanned.")
-    for host in assessment.hosts:
+    for host in graded:
         lines.extend(_host_block(host, paint))
+    if unresolved:
+        lines.append("")
+        lines.append("Not resolvable")
+        lines.append("  These names had no address, so they are not part of the grade.")
+        for host in unresolved:
+            lines.append(f"  {host.hostname}  {host.error or 'Name did not resolve'}")
 
     lines.append(
         "  Post-quantum key exchange: "
@@ -143,9 +155,15 @@ def _cert_line(item: dict) -> str:
 
 def _host_block(host, paint: _Paint) -> list[str]:
     where = host.ip_address or "no address"
-    header = f"  {host.hostname}:{host.port}   {paint.grade(host.grade)}   {where}   {host.status.replace('_', ' ')}"
+    marker = " partial" if host.status == "partial" else ""
+    header = (
+        f"  {host.hostname}:{host.port}   {paint.grade(host.grade)}{marker}"
+        f"   {where}   {host.status.replace('_', ' ')}"
+    )
     lines = ["", header]
-    if host.error and host.status != "scanned":
+    if host.skipped:
+        lines.append("    Not finished  " + ", ".join(host.skipped))
+    if host.error and host.status not in {"scanned", "partial"}:
         lines.append(f"    {host.error}")
         if not host.certificate and not host.protocols:
             return lines

@@ -94,9 +94,12 @@ ct-cert-scanner serve --base-path /certs --data-dir /var/lib/ct-cert-scanner
 
 1. Enter a domain. A URL such as `https://example.com/path` is accepted and
    reduced to `example.com`.
-2. Open **Options** for the port, host cap, per-host timeout, expiry window,
-   CT retries, and fallbacks. Defaults match the CLI. Host timeout defaults
-   to 120 seconds, or `CT_CERT_SCANNER_HOST_TIMEOUT` when that is set.
+2. Open **Options** for the port, host cap, per-host timeout, connect jitter,
+   connections per address, expiry window, CT retries, and fallbacks. Defaults
+   match the CLI. Host timeout defaults to 120 seconds. Connect jitter
+   defaults to `0.5-10` (use `0` to disable it). Connections per address
+   default to 2. `CT_CERT_SCANNER_HOST_TIMEOUT`, `CT_CERT_SCANNER_CONNECT_JITTER`,
+   and `CT_CERT_SCANNER_PER_IP_CONCURRENCY` override those defaults.
 3. Submit. The browser opens `/scans/<id>` (or `/certs/scans/<id>` when a
    prefix is configured) and follows progress with a server-sent event stream:
    CT attempts, deduplicated certificate count, each host as it connects, and
@@ -113,9 +116,12 @@ ct-cert-scanner serve --base-path /certs --data-dir /var/lib/ct-cert-scanner
 6. If the stream drops, the page reconnects and keeps polling
    `GET /api/scans/<id>`. It loads the report when the saved scan is `done`.
    It says "scan failed" only when the backend status is `error`.
-7. When the scan completes, the same page becomes the report. The log
-   collapses; open Activity to read it again. Refreshing a finished scan
-   renders the report again, including its timeline.
+7. When the scan completes, the same page becomes the report. Hosts that
+   stopped early still show the checks that finished, with a partial marker
+   next to the grade. Names that did not resolve are listed under Not
+   resolvable and are not part of the grade. The log collapses; open Activity
+   to read it again. Refreshing a finished scan renders the report again,
+   including its timeline.
 
 The report has:
 

@@ -17,6 +17,19 @@ from ct_cert_scanner.formatting import (
 )
 
 
+def default_connect_jitter() -> str:
+    """Re-export so callers can read the environment next to the other defaults."""
+    from ct_cert_scanner.pace import default_connect_jitter as _default
+
+    return _default()
+
+
+def default_per_ip_concurrency() -> int:
+    from ct_cert_scanner.pace import default_per_ip_concurrency as _default
+
+    return _default()
+
+
 def default_host_timeout() -> int:
     """Seconds one host may take. ``CT_CERT_SCANNER_HOST_TIMEOUT`` overrides 120."""
     raw = os.environ.get("CT_CERT_SCANNER_HOST_TIMEOUT", "").strip()
@@ -56,6 +69,8 @@ class ScanOptions:
     network_timeout: int = 8
     network_retries: int = 0
     host_timeout: int = field(default_factory=default_host_timeout)
+    connect_jitter: str = field(default_factory=default_connect_jitter)
+    per_ip_concurrency: int = field(default_factory=default_per_ip_concurrency)
     full: bool = False
     ct_only: bool = False
     expiry_days: int = 30
@@ -88,6 +103,14 @@ def validate_options(options: ScanOptions) -> ScanOptions:
         raise DomainError("Network retries must be between 0 and 5.")
     if not 10 <= options.host_timeout <= 600:
         raise DomainError("Host timeout must be between 10 and 600 seconds.")
+    if not 1 <= options.per_ip_concurrency <= 20:
+        raise DomainError("Per-address connection limit must be between 1 and 20.")
+    try:
+        from ct_cert_scanner.pace import parse_jitter
+
+        parse_jitter(options.connect_jitter)
+    except ValueError as exc:
+        raise DomainError(str(exc)) from exc
     if not 1 <= options.expiry_days <= 365:
         raise DomainError("Expiry window must be between 1 and 365 days.")
     return options
@@ -242,6 +265,7 @@ class HostObservation:
     protocols: list[ProtocolObservation] = field(default_factory=list)
     checks: CheckObservation = field(default_factory=CheckObservation)
     command_errors: list[str] = field(default_factory=list)
+    skipped: list[str] = field(default_factory=list)
     pqc: dict[str, Any] | None = None
 
 
@@ -280,6 +304,7 @@ class HostReport:
     checks: dict[str, str]
     command_errors: list[str]
     pqc: dict[str, Any] | None = None
+    skipped: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -295,6 +320,7 @@ class HostReport:
             "checks": self.checks,
             "command_errors": list(self.command_errors),
             "pqc": self.pqc,
+            "skipped": list(self.skipped),
         }
 
 
@@ -401,9 +427,11 @@ class Assessment:
         finding_counts = {severity: 0 for severity in SEVERITY_ORDER}
         for row in self.finding_rows():
             finding_counts[row["severity"]] += 1
-        scanned = [host for host in self.hosts if host.status == "scanned"]
-        failed = [host for host in self.hosts if host.status != "scanned"]
-        grades = [host.grade for host in scanned]
+        scanned = [host for host in self.hosts if host.status in {"scanned", "partial"}]
+        failed = [
+            host for host in self.hosts if host.status not in {"scanned", "partial", "dns_failure"}
+        ]
+        grades = [host.grade for host in scanned if host.grade != "N/A"]
         overall = "N/A"
         for grade in GRADE_ORDER:
             if grade in grades:
@@ -427,6 +455,8 @@ class Assessment:
             "issuer_count": len(issuers),
             "hosts_scheduled": len(self.hosts),
             "hosts_scanned": len(scanned),
+            "hosts_partial": sum(1 for host in self.hosts if host.status == "partial"),
+            "hosts_unresolved": sum(1 for host in self.hosts if host.status == "dns_failure"),
             "hosts_failed": len(failed),
             "expired_leaves": expired_leaves,
             "expiring_leaves": expiring_leaves,
@@ -501,6 +531,7 @@ class Assessment:
                 checks=dict(item.get("checks") or {}),
                 command_errors=list(item.get("command_errors") or []),
                 pqc=item.get("pqc") if isinstance(item.get("pqc"), dict) else None,
+                skipped=list(item.get("skipped") or []),
             )
             for item in data.get("hosts") or []
         ]

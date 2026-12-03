@@ -7,6 +7,7 @@ from pathlib import Path
 
 from ct_cert_scanner.formatting import plural
 from ct_cert_scanner.models import Assessment
+from ct_cert_scanner.pace import pacing_note
 
 _CSS = """
 @page {
@@ -95,6 +96,7 @@ def render_pdf_html(assessment: Assessment) -> str:
     {_stat("PQC ready", summary.get("pqc_ready", 0))}
   </tr></table>
   <p class="note">Post-quantum status is the TLS 1.3 key exchange only (hybrid groups such as X25519MLKEM768). Certificates remain classical RSA or ECDSA.</p>
+  {f'<p class="note">{escape(pacing_note(assessment.options) or "")}</p>' if pacing_note(assessment.options) else ""}
   <p class="note">Window for “expiring soon” is {assessment.expiry_days} days.
   Grades: A no issues, B low, C medium, D high, F critical. Unreachable hosts are N/A and do not lower the grade.</p>
   {_notes(assessment)}
@@ -175,13 +177,16 @@ def _findings(assessment: Assessment) -> str:
 
 
 def _hosts(assessment: Assessment) -> str:
-    if not assessment.hosts:
+    graded = [host for host in assessment.hosts if host.status != "dns_failure"]
+    unresolved = [host for host in assessment.hosts if host.status == "dns_failure"]
+    if not graded and not unresolved:
         return "<p>No hosts were scanned.</p>"
     blocks = []
-    for host in assessment.hosts:
+    for host in graded:
         cert = host.certificate or {}
+        grade = host.grade + (" partial" if host.status == "partial" else "")
         lines = [
-            f"<div class='host'><h3>{escape(host.hostname)}:{host.port} · {escape(host.grade)}</h3>",
+            f"<div class='host'><h3>{escape(host.hostname)}:{host.port} · {escape(grade)}</h3>",
             f"<p class='note'>{escape(host.status.replace('_', ' '))}",
         ]
         if host.ip_address:
@@ -232,7 +237,9 @@ def _hosts(assessment: Assessment) -> str:
             lines.append(
                 f"<p>Post-quantum key exchange: {escape(str(group))}. Certificate remains classical.</p>"
             )
-        if host.status == "scanned" and host.checks:
+        if host.skipped:
+            lines.append(f"<p>Not finished: {escape(', '.join(host.skipped))}</p>")
+        if host.status in {"scanned", "partial"} and host.checks:
             bits = [f"{name}: {value}" for name, value in host.checks.items()]
             lines.append(f"<p class='note'>{escape(' · '.join(bits))}</p>")
         visible = [item for item in host.findings if item.severity != "info"]
@@ -246,6 +253,16 @@ def _hosts(assessment: Assessment) -> str:
             lines.append("</ul>")
         lines.append("</div>")
         blocks.append("".join(lines))
+    if unresolved:
+        items = "".join(
+            f"<li>{escape(host.hostname)} — {escape(host.error or 'Name did not resolve')}</li>"
+            for host in unresolved
+        )
+        blocks.append(
+            "<h2>Not resolvable</h2>"
+            "<p class='note'>These names had no address, so they are not part of the grade.</p>"
+            f"<ul>{items}</ul>"
+        )
     return "".join(blocks)
 
 

@@ -19,6 +19,18 @@ from ct_cert_scanner.models import (
     ProtocolObservation,
     ScanOptions,
 )
+from ct_cert_scanner.pace import (
+    ConnectPacer,
+    HostClock,
+    active_pacer,
+    bind_host,
+    describe_pacing,
+    install_connection_pacing,
+    parse_jitter,
+    reset_pacer,
+    unbind_host,
+    use_pacer,
+)
 from ct_cert_scanner.pqc import pqc_label, probe_pqc
 
 ProgressFn = Callable[[ProgressEvent], None]
@@ -145,10 +157,30 @@ def scan_hosts(
     def current_eta() -> float | None:
         return estimate_eta(time.monotonic() - scan_started, state["units"], units_total)
 
+    install_connection_pacing()
+    pacer = ConnectPacer(
+        jitter=parse_jitter(options.connect_jitter),
+        per_ip=options.per_ip_concurrency,
+        on_wait=lambda hostname, delay, ip: emit(
+            f"Waiting {delay:.1f} s before connecting to {hostname}",
+            phase="scan",
+            hostname=hostname,
+            status="scanning",
+            detail=f"waiting {delay:.1f} s",
+            ip=ip,
+            completed=hosts_done_box[0],
+            total=total,
+            eta_s=current_eta(),
+        ),
+    )
+    pacer_token = use_pacer(pacer)
+
     if resolvable:
         emit(
             f"Scanning {len(resolvable)} hosts on port {options.port}. "
-            f"Each host stops after {options.host_timeout}s.",
+            + describe_pacing(
+                options.connect_jitter, options.per_ip_concurrency, options.host_timeout
+            ),
             phase="scan",
             completed=hosts_done_box[0],
             total=total,
@@ -197,6 +229,7 @@ def scan_hosts(
                         current_eta,
                         total,
                         finished,
+                        pacer,
                     ): hostname
                     for hostname, location in resolvable
                 }
@@ -228,6 +261,7 @@ def scan_hosts(
     finally:
         stop_status.set()
         status_thread.join(timeout=1)
+        reset_pacer(pacer_token)
 
     ordered: list[HostObservation] = []
     for hostname in hostnames:
@@ -256,6 +290,7 @@ def _scan_one_host(
     current_eta: Callable[[], float | None],
     total: int,
     finished: set[str],
+    pacer: ConnectPacer | None = None,
 ) -> HostObservation:
     """Scan one host. A timeout or exception stays on this host."""
     ip_address = getattr(location, "ip_address", None)
@@ -267,12 +302,15 @@ def _scan_one_host(
     )
     with progress_lock:
         in_progress[hostname] = (time.monotonic(), ip_address)
-    deadline = time.monotonic() + max(1, options.host_timeout)
+    clock = HostClock(options.host_timeout)
+    if pacer is not None:
+        bind_host(hostname, pacer)
+        pacer.register(hostname, clock)
     try:
-        for kind, commands, label in _command_groups(options.full):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                _mark_timeout(observation, options.host_timeout)
+        groups = _command_groups(options.full)
+        for index, (kind, commands, label) in enumerate(groups):
+            if clock.expired():
+                _mark_timeout(observation, options.host_timeout, _remaining_checks(groups, index))
                 break
             group_started = time.monotonic()
             emit(
@@ -287,12 +325,12 @@ def _scan_one_host(
                 eta_s=current_eta(),
             )
             try:
-                grouped = _run_bounded([(hostname, location)], commands, options, remaining)
+                grouped = _run_bounded([(hostname, location)], commands, options, clock)
             except Exception as exc:
                 _record_host_exception(observation, exc)
                 break
             if grouped is None:
-                _mark_timeout(observation, options.host_timeout)
+                _mark_timeout(observation, options.host_timeout, _remaining_checks(groups, index))
                 break
             got = grouped.get(hostname)
             if got is None:
@@ -328,10 +366,14 @@ def _scan_one_host(
             )
         else:
             _probe_pqc(
-                hostname, observation, options, deadline, emit, hosts_done_box, current_eta, total
+                hostname, observation, options, clock, emit, hosts_done_box, current_eta, total
             )
     except Exception as exc:
         _record_host_exception(observation, exc)
+    finally:
+        if pacer is not None:
+            pacer.unregister(hostname)
+            unbind_host(hostname, pacer)
     _finish_host_progress(
         hostname,
         observation,
@@ -352,7 +394,7 @@ def _probe_pqc(
     hostname: str,
     observation: HostObservation,
     options: ScanOptions,
-    deadline: float,
+    clock: HostClock,
     emit: ProgressFn,
     hosts_done_box: list[int],
     current_eta: Callable[[], float | None],
@@ -360,8 +402,8 @@ def _probe_pqc(
 ) -> None:
     if observation.status != "scanned":
         return
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
+    remaining = clock.remaining()
+    if clock.expired() or remaining <= 0:
         observation.pqc = {
             "supported": None,
             "group": None,
@@ -381,12 +423,25 @@ def _probe_pqc(
         total=total,
         eta_s=current_eta(),
     )
+    pacer = active_pacer(hostname)
     try:
-        observation.pqc = probe_pqc(
-            hostname,
-            options.port,
-            timeout=max(3, min(remaining, float(options.network_timeout) + 4)),
-        )
+        if pacer is None:
+            observation.pqc = probe_pqc(
+                hostname,
+                options.port,
+                timeout=max(3, min(max(remaining, 0.1), float(options.network_timeout) + 4)),
+            )
+        else:
+            with pacer.slot(
+                hostname, None if observation.ip_address is None else str(observation.ip_address)
+            ):
+                observation.pqc = probe_pqc(
+                    hostname,
+                    options.port,
+                    timeout=max(
+                        3, min(max(clock.remaining(), 0.1), float(options.network_timeout) + 4)
+                    ),
+                )
     except Exception as exc:
         observation.pqc = {
             "supported": None,
@@ -404,10 +459,10 @@ def _run_bounded(
     active: list[tuple[str, Any]],
     commands: set[Any],
     options: ScanOptions,
-    timeout_s: float,
+    clock: HostClock,
 ) -> dict[str, HostObservation] | None:
-    """Run one sslyze group. None means the host deadline elapsed while it was running."""
-    if timeout_s <= 0:
+    """Run one sslyze group. None means the host's work budget elapsed."""
+    if clock.expired():
         return None
     box: dict[str, Any] = {}
 
@@ -419,9 +474,10 @@ def _run_bounded(
 
     thread = threading.Thread(target=work, name="sslyze-host", daemon=True)
     thread.start()
-    thread.join(timeout=max(0.05, timeout_s))
-    if thread.is_alive():
-        return None
+    while thread.is_alive():
+        if clock.expired():
+            return None
+        thread.join(0.05)
     if "error" in box:
         raise box["error"]
     result = box.get("result")
@@ -462,12 +518,42 @@ def _apply_dead_end(base: HostObservation, got: HostObservation) -> None:
     base.command_errors.append(message)
 
 
-def _mark_timeout(observation: HostObservation, seconds: int) -> None:
+def _remaining_checks(groups: list[tuple[str, set[Any], str]], index: int) -> list[str]:
+    labels = [label for _kind, _commands, label in groups[index:]]
+    labels.append("post-quantum key exchange")
+    return labels
+
+
+def _has_review_data(observation: HostObservation) -> bool:
+    if observation.certificate is not None or observation.protocols:
+        return True
+    checks = observation.checks
+    for name in (
+        "heartbleed",
+        "robot",
+        "ccs_injection",
+        "compression",
+        "secure_renegotiation",
+        "client_renegotiation_dos",
+        "fallback_scsv",
+        "ems",
+        "early_data",
+        "hsts_present",
+        "session_resumption",
+    ):
+        if getattr(checks, name) is not None:
+            return True
+    return bool(checks.curves)
+
+
+def _mark_timeout(observation: HostObservation, seconds: int, skipped: list[str]) -> None:
+    observation.skipped = list(skipped)
+    unfinished = ", ".join(skipped) if skipped else "remaining checks"
+    observation.error = f"Stopped after {seconds}s. Not finished: {unfinished}."
+    if _has_review_data(observation):
+        observation.status = "partial"
+        return
     observation.status = "timeout"
-    observation.error = (
-        f"Stopped after {seconds}s. The host did not finish in time, "
-        "so remaining TLS checks were skipped."
-    )
 
 
 def _record_host_exception(observation: HostObservation, exc: BaseException) -> None:
@@ -501,7 +587,10 @@ def _finish_host_progress(
         state["units"] += 1
         hosts_done_box[0] += 1
         done = hosts_done_box[0]
-    if observation.status == "timeout":
+    if observation.status == "partial":
+        phase_status = "partial"
+        message = f"{hostname} partial after {options.host_timeout}s"
+    elif observation.status == "timeout":
         phase_status = "timeout"
         message = f"{hostname} timed out after {options.host_timeout}s"
     elif observation.status != "scanned":

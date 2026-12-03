@@ -253,6 +253,20 @@ seconds, or `CT_CERT_SCANNER_HOST_TIMEOUT`) stops that host, marks it
 also skips the remaining TLS checks for that host, instead of waiting for
 every cipher and vulnerability probe to time out on its own. One host
 raising an error is recorded on that host and does not discard the report.
+If the time limit arrives after some checks have finished, those results are
+kept. The host is marked partial, graded from what was collected, and counted
+in the overall grade. Names that do not resolve are listed separately and are
+not part of that grade.
+
+Before every new TLS connection, the scanner waits a random
+`--connect-jitter` (default `0.5-10` seconds, or `0` to turn it off). The
+wait is inside sslyze's connection setup, so it covers each cipher probe,
+each vulnerability check, each retry, and the post-quantum probe, not only
+the first connection to a host. Names that resolve to the same address share
+`--per-ip-concurrency` open connections (default 2). Those waits are logged
+(`Waiting 3.2 s before connecting to host`) and do not count toward the
+per-host work limit. The same values are stored with the scan and written
+into the report's options.
 
 ![Activity log for rapanen.fi, including the post-quantum probe](docs/images/ui-pqc-report.png)
 
@@ -312,7 +326,9 @@ PDF from the command-line run quoted above (4 pages).
 | `--connections` | 4 | Parallel connections per host |
 | `--network-timeout` | 8 | Seconds for one TLS connection. Not retried unless `--network-retries` is raised |
 | `--network-retries` | 0 | Extra attempts after a connection timeout |
-| `--host-timeout` | `CT_CERT_SCANNER_HOST_TIMEOUT`, or 120 | Seconds allowed for one host. A slower host is marked `timeout` and the scan continues |
+| `--host-timeout` | `CT_CERT_SCANNER_HOST_TIMEOUT`, or 120 | Seconds of TLS work for one host. Polite connection waits are not included. A slower host is marked `timeout` and the scan continues |
+| `--connect-jitter` | `CT_CERT_SCANNER_CONNECT_JITTER`, or `0.5-10` | Random delay before every new TLS connection, as `MIN-MAX` seconds. `0` disables it |
+| `--per-ip-concurrency` | `CT_CERT_SCANNER_PER_IP_CONCURRENCY`, or 2 | Connections open at once to one resolved address. Names that share a firewall share this cap |
 | `--full` | off | Also test session resumption and elliptic curves |
 | `--ct-only` | off | Inventory only, no TLS scans |
 | `--json` `--html` `--markdown` `--pdf` |  | Write that report. `-` means stdout |

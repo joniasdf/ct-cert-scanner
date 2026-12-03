@@ -239,8 +239,20 @@ buttons on that page download PDF, JSON, Markdown, and HTML for the same scan.
 While a scan runs, the page keeps a per-host status table and a timestamped
 activity log. The log names the Certificate Transparency source, retries,
 DNS results, and each TLS check as it finishes, including the hybrid
-post-quantum key exchange probe. Reopening a finished scan still shows that
-timeline. It collapses after the report appears.
+post-quantum key exchange probe. Hosts that have already finished stay in
+that table, with a grade, while slower hosts are still running. Every 15
+seconds the log names the hosts still in progress, and the event stream
+sends a heartbeat so a reverse proxy does not close a quiet connection.
+If the stream drops, the page reconnects and polls the saved scan. It shows
+"scan failed" only when the server recorded an error. Reopening a finished
+scan still shows the timeline. It collapses after the report appears.
+
+A single host cannot hold the scan open. `--host-timeout` (default 120
+seconds, or `CT_CERT_SCANNER_HOST_TIMEOUT`) stops that host, marks it
+`timeout`, and continues with the others. The first connectivity timeout
+also skips the remaining TLS checks for that host, instead of waiting for
+every cipher and vulnerability probe to time out on its own. One host
+raising an error is recorded on that host and does not discard the report.
 
 ![Activity log for rapanen.fi, including the post-quantum probe](docs/images/ui-pqc-report.png)
 
@@ -298,8 +310,9 @@ PDF from the command-line run quoted above (4 pages).
 | `--no-certspotter` | off | Do not fall back to Cert Spotter |
 | `--concurrency` | 6 | Hosts scanned at once |
 | `--connections` | 4 | Parallel connections per host |
-| `--network-timeout` | 8 | Seconds for one TLS connection |
-| `--network-retries` | 2 | TLS connection retries |
+| `--network-timeout` | 8 | Seconds for one TLS connection. Not retried unless `--network-retries` is raised |
+| `--network-retries` | 0 | Extra attempts after a connection timeout |
+| `--host-timeout` | `CT_CERT_SCANNER_HOST_TIMEOUT`, or 120 | Seconds allowed for one host. A slower host is marked `timeout` and the scan continues |
 | `--full` | off | Also test session resumption and elliptic curves |
 | `--ct-only` | off | Inventory only, no TLS scans |
 | `--json` `--html` `--markdown` `--pdf` |  | Write that report. `-` means stdout |

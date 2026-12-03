@@ -12,7 +12,13 @@ from ct_cert_scanner import __version__
 from ct_cert_scanner.assess import run_assessment
 from ct_cert_scanner.ct import CtLookupError
 from ct_cert_scanner.domain import DomainError, normalize_domain
-from ct_cert_scanner.models import SEVERITY_ORDER, Assessment, ScanOptions, validate_options
+from ct_cert_scanner.models import (
+    SEVERITY_ORDER,
+    Assessment,
+    ScanOptions,
+    default_host_timeout,
+    validate_options,
+)
 from ct_cert_scanner.pdf import PdfError, render_pdf_bytes
 from ct_cert_scanner.report_html import render_html
 from ct_cert_scanner.report_markdown import render_markdown
@@ -119,6 +125,7 @@ def _scan(argv: list[str]) -> int:
                 per_server_connections=parsed.connections,
                 network_timeout=parsed.network_timeout,
                 network_retries=parsed.network_retries,
+                host_timeout=parsed.host_timeout,
                 full=parsed.full,
                 ct_only=parsed.ct_only,
                 expiry_days=parsed.expiry_days,
@@ -247,7 +254,21 @@ def _scan_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--network-timeout", type=int, default=8, help="TLS connection timeout in seconds"
     )
-    parser.add_argument("--network-retries", type=int, default=2, help="TLS connection retries")
+    parser.add_argument(
+        "--network-retries",
+        type=int,
+        default=0,
+        help="Extra attempts after a TLS connection times out (default: 0)",
+    )
+    parser.add_argument(
+        "--host-timeout",
+        type=int,
+        default=default_host_timeout(),
+        help=(
+            "Seconds allowed for one host, including every TLS check "
+            "(default: 120, or CT_CERT_SCANNER_HOST_TIMEOUT)"
+        ),
+    )
     parser.add_argument(
         "--full", action="store_true", help="Also test session resumption and elliptic curves"
     )

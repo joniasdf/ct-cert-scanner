@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
@@ -13,7 +14,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 
 from ct_cert_scanner.domain import DomainError, normalize_domain
-from ct_cert_scanner.models import ScanOptions, validate_options
+from ct_cert_scanner.models import ScanOptions, default_host_timeout, validate_options
 from ct_cert_scanner.pdf import PdfError, render_pdf_bytes
 from ct_cert_scanner.report_html import render_html
 from ct_cert_scanner.report_markdown import render_markdown
@@ -37,7 +38,8 @@ class ScanIn(BaseModel):
     concurrency: int = 6
     per_server_connections: int = 4
     network_timeout: int = 8
-    network_retries: int = 2
+    network_retries: int = 0
+    host_timeout: int | None = None
     full: bool = False
     ct_only: bool = False
     expiry_days: int = 30
@@ -61,7 +63,7 @@ def create_app(runner=None, base_path: str | None = None, data_dir=None):
 
     @app.get("/", response_class=HTMLResponse)
     def home(request: Request) -> HTMLResponse:
-        return _page(request, "home.html")
+        return _page(request, "home.html", host_timeout=default_host_timeout())
 
     @app.get("/scans/{scan_id}", response_class=HTMLResponse)
     def scan_page(request: Request, scan_id: str) -> HTMLResponse:
@@ -94,6 +96,11 @@ def create_app(runner=None, base_path: str | None = None, data_dir=None):
                     per_server_connections=payload.per_server_connections,
                     network_timeout=payload.network_timeout,
                     network_retries=payload.network_retries,
+                    host_timeout=(
+                        payload.host_timeout
+                        if payload.host_timeout is not None
+                        else default_host_timeout()
+                    ),
                     full=payload.full,
                     ct_only=payload.ct_only,
                     expiry_days=payload.expiry_days,
@@ -116,22 +123,40 @@ def create_app(runner=None, base_path: str | None = None, data_dir=None):
         _job_or_404(request, scan_id)
 
         async def generate():
-            index = 0
+            job = request.app.state.jobs.get(scan_id)
+            index = resume_index(
+                request.headers.get("last-event-id"),
+                len(job.events) if job is not None else 0,
+            )
+            last_beat = time.monotonic()
             while True:
                 if await request.is_disconnected():
                     break
                 job = request.app.state.jobs.get(scan_id)
                 if job is None:
                     missing = "This scan is not on this server."
-                    yield _frame({"phase": "error", "message": missing})
-                    yield _frame({"phase": "eof", "message": "error", "error": missing})
+                    yield format_sse({"phase": "error", "message": missing}, event_id=index)
+                    index += 1
+                    yield format_sse(
+                        {"phase": "eof", "message": "error", "error": missing},
+                        event_id=index,
+                    )
                     break
-                for event in job.events[index:]:
-                    yield _frame(event)
-                index = len(job.events)
+                events = job.events
+                while index < len(events):
+                    yield format_sse(events[index], event_id=index)
+                    index += 1
+                    last_beat = time.monotonic()
                 if job.status in {"done", "error"}:
-                    yield _frame({"phase": "eof", "message": job.status, "error": job.error})
+                    yield format_sse(
+                        {"phase": "eof", "message": job.status, "error": job.error},
+                        event_id=index,
+                    )
                     break
+                now = time.monotonic()
+                if now - last_beat >= SSE_HEARTBEAT_S:
+                    yield format_sse_comment()
+                    last_beat = now
                 await asyncio.sleep(0.4)
 
         return StreamingResponse(
@@ -219,5 +244,29 @@ def _download(body: bytes, media_type: str, filename: str) -> Response:
     )
 
 
-def _frame(payload: dict) -> str:
-    return f"data: {json.dumps(payload)}\n\n"
+SSE_HEARTBEAT_S = 15.0
+
+
+def resume_index(last_event_id: str | None, event_count: int) -> int:
+    """Index of the first event to send after ``Last-Event-ID``."""
+    if not last_event_id:
+        return 0
+    try:
+        parsed = int(str(last_event_id).strip())
+    except ValueError:
+        return 0
+    if parsed < 0:
+        return 0
+    return min(parsed + 1, max(event_count, 0))
+
+
+def format_sse(payload: dict, event_id: int | None = None) -> str:
+    parts: list[str] = []
+    if event_id is not None:
+        parts.append(f"id: {event_id}")
+    parts.append("data: " + json.dumps(payload, separators=(",", ":")))
+    return "\n".join(parts) + "\n\n"
+
+
+def format_sse_comment(text: str = "keep-alive") -> str:
+    return f": {text}\n\n"

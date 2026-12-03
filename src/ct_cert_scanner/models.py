@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import asdict, dataclass, field, is_dataclass
 from datetime import datetime
 from typing import Any
@@ -14,6 +15,17 @@ from ct_cert_scanner.formatting import (
     utcnow,
     validity,
 )
+
+
+def default_host_timeout() -> int:
+    """Seconds one host may take. ``CT_CERT_SCANNER_HOST_TIMEOUT`` overrides 120."""
+    raw = os.environ.get("CT_CERT_SCANNER_HOST_TIMEOUT", "").strip()
+    if not raw:
+        return 120
+    try:
+        return int(raw)
+    except ValueError:
+        return 120
 
 
 def _jsonable(value: Any) -> Any:
@@ -42,7 +54,8 @@ class ScanOptions:
     concurrency: int = 6
     per_server_connections: int = 4
     network_timeout: int = 8
-    network_retries: int = 2
+    network_retries: int = 0
+    host_timeout: int = field(default_factory=default_host_timeout)
     full: bool = False
     ct_only: bool = False
     expiry_days: int = 30
@@ -73,6 +86,8 @@ def validate_options(options: ScanOptions) -> ScanOptions:
         raise DomainError("Network timeout must be between 2 and 60 seconds.")
     if not 0 <= options.network_retries <= 5:
         raise DomainError("Network retries must be between 0 and 5.")
+    if not 10 <= options.host_timeout <= 600:
+        raise DomainError("Host timeout must be between 10 and 600 seconds.")
     if not 1 <= options.expiry_days <= 365:
         raise DomainError("Expiry window must be between 1 and 365 days.")
     return options
@@ -298,6 +313,7 @@ class ProgressEvent:
     hosts_done: int | None = None
     hosts_total: int | None = None
     quiet: bool = False
+    result: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         from ct_cert_scanner.formatting import utcnow
@@ -317,6 +333,7 @@ class ProgressEvent:
             "hosts_done": self.hosts_done,
             "hosts_total": self.hosts_total,
             "quiet": self.quiet,
+            "result": self.result,
         }
         return payload
 

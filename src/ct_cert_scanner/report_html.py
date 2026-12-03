@@ -5,6 +5,7 @@ from __future__ import annotations
 from html import escape
 
 from ct_cert_scanner.models import Assessment
+from ct_cert_scanner.pace import pacing_note
 
 _CSS = """
 :root {
@@ -81,6 +82,7 @@ def render_html(assessment: Assessment) -> str:
         ),
         "</header><main class='wrap'>",
         _cards(summary, assessment.expiry_days),
+        _pacing(assessment),
         "<h2>Findings</h2>",
         _findings_table(assessment),
         "<h2>Hosts</h2>",
@@ -93,6 +95,13 @@ def render_html(assessment: Assessment) -> str:
         "</main></body></html>",
     ]
     return "\n".join(parts)
+
+
+def _pacing(assessment: Assessment) -> str:
+    note = pacing_note(assessment.options)
+    if not note:
+        return ""
+    return f"<p class='meta'>{escape(note)}</p>"
 
 
 def _cards(summary: dict, expiry_days: int) -> str:
@@ -135,15 +144,22 @@ def _findings_table(assessment: Assessment) -> str:
 
 
 def _hosts(assessment: Assessment) -> str:
-    if not assessment.hosts:
+    graded = [host for host in assessment.hosts if host.status != "dns_failure"]
+    unresolved = [host for host in assessment.hosts if host.status == "dns_failure"]
+    if not graded and not unresolved:
         return "<p>No hosts were scanned.</p>"
     blocks = []
-    for host in assessment.hosts:
+    if not graded:
+        blocks.append("<p>No hosts were scanned.</p>")
+    for host in graded:
         cert = host.certificate or {}
-        bits = [f"Grade {host.grade}", host.status.replace("_", " ")]
+        grade = host.grade + (" partial" if host.status == "partial" else "")
+        bits = [f"Grade {grade}", host.status.replace("_", " ")]
         if host.ip_address:
             bits.append(host.ip_address)
         inner = [f"<p class='meta'>{escape(' · '.join(bits))}</p>"]
+        if host.skipped:
+            inner.append(f"<p>Not finished: {escape(', '.join(host.skipped))}</p>")
         if host.error:
             inner.append(f"<p>{escape(host.error)}</p>")
         if cert:
@@ -192,9 +208,19 @@ def _hosts(assessment: Assessment) -> str:
             )
         blocks.append(
             "<details>"
-            f"<summary>{escape(host.hostname)}:{host.port} · {escape(host.grade)}</summary>"
+            f"<summary>{escape(host.hostname)}:{host.port} · {escape(grade)}</summary>"
             + "".join(inner)
             + "</details>"
+        )
+    if unresolved:
+        items = "".join(
+            f"<li>{escape(host.hostname)} — {escape(host.error or 'Name did not resolve')}</li>"
+            for host in unresolved
+        )
+        blocks.append(
+            "<h2>Not resolvable</h2>"
+            "<p class='meta'>These names had no address, so they are not part of the grade.</p>"
+            f"<ul class='clean'>{items}</ul>"
         )
     return "".join(blocks)
 

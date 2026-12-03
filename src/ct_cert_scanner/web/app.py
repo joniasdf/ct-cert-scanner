@@ -14,7 +14,13 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 
 from ct_cert_scanner.domain import DomainError, normalize_domain
-from ct_cert_scanner.models import ScanOptions, default_host_timeout, validate_options
+from ct_cert_scanner.models import (
+    ScanOptions,
+    default_connect_jitter,
+    default_host_timeout,
+    default_per_ip_concurrency,
+    validate_options,
+)
 from ct_cert_scanner.pdf import PdfError, render_pdf_bytes
 from ct_cert_scanner.report_html import render_html
 from ct_cert_scanner.report_markdown import render_markdown
@@ -40,6 +46,8 @@ class ScanIn(BaseModel):
     network_timeout: int = 8
     network_retries: int = 0
     host_timeout: int | None = None
+    connect_jitter: str | None = None
+    per_ip_concurrency: int | None = None
     full: bool = False
     ct_only: bool = False
     expiry_days: int = 30
@@ -63,7 +71,13 @@ def create_app(runner=None, base_path: str | None = None, data_dir=None):
 
     @app.get("/", response_class=HTMLResponse)
     def home(request: Request) -> HTMLResponse:
-        return _page(request, "home.html", host_timeout=default_host_timeout())
+        return _page(
+            request,
+            "home.html",
+            host_timeout=default_host_timeout(),
+            connect_jitter=default_connect_jitter(),
+            per_ip_concurrency=default_per_ip_concurrency(),
+        )
 
     @app.get("/scans/{scan_id}", response_class=HTMLResponse)
     def scan_page(request: Request, scan_id: str) -> HTMLResponse:
@@ -100,6 +114,16 @@ def create_app(runner=None, base_path: str | None = None, data_dir=None):
                         payload.host_timeout
                         if payload.host_timeout is not None
                         else default_host_timeout()
+                    ),
+                    connect_jitter=(
+                        payload.connect_jitter
+                        if payload.connect_jitter is not None
+                        else default_connect_jitter()
+                    ),
+                    per_ip_concurrency=(
+                        payload.per_ip_concurrency
+                        if payload.per_ip_concurrency is not None
+                        else default_per_ip_concurrency()
                     ),
                     full=payload.full,
                     ct_only=payload.ct_only,

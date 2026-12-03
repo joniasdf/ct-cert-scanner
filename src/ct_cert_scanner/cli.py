@@ -16,7 +16,9 @@ from ct_cert_scanner.models import (
     SEVERITY_ORDER,
     Assessment,
     ScanOptions,
+    default_connect_jitter,
     default_host_timeout,
+    default_per_ip_concurrency,
     validate_options,
 )
 from ct_cert_scanner.pdf import PdfError, render_pdf_bytes
@@ -126,6 +128,8 @@ def _scan(argv: list[str]) -> int:
                 network_timeout=parsed.network_timeout,
                 network_retries=parsed.network_retries,
                 host_timeout=parsed.host_timeout,
+                connect_jitter=parsed.connect_jitter,
+                per_ip_concurrency=parsed.per_ip_concurrency,
                 full=parsed.full,
                 ct_only=parsed.ct_only,
                 expiry_days=parsed.expiry_days,
@@ -265,8 +269,25 @@ def _scan_parser() -> argparse.ArgumentParser:
         type=int,
         default=default_host_timeout(),
         help=(
-            "Seconds allowed for one host, including every TLS check "
+            "Seconds of TLS work allowed for one host. Connection waits are not included "
             "(default: 120, or CT_CERT_SCANNER_HOST_TIMEOUT)"
+        ),
+    )
+    parser.add_argument(
+        "--connect-jitter",
+        default=default_connect_jitter(),
+        help=(
+            "Random delay before each new TLS connection, as MIN-MAX seconds. "
+            "0 disables it (default: 0.5-10, or CT_CERT_SCANNER_CONNECT_JITTER)"
+        ),
+    )
+    parser.add_argument(
+        "--per-ip-concurrency",
+        type=int,
+        default=default_per_ip_concurrency(),
+        help=(
+            "Connections open at once to one resolved address "
+            "(default: 2, or CT_CERT_SCANNER_PER_IP_CONCURRENCY)"
         ),
     )
     parser.add_argument(

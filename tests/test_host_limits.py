@@ -2,7 +2,12 @@
 
 import time
 
-from ct_cert_scanner.models import HostObservation, ProtocolObservation, ScanOptions
+from ct_cert_scanner.models import (
+    CertificateObservation,
+    HostObservation,
+    ProtocolObservation,
+    ScanOptions,
+)
 from ct_cert_scanner.scanner import _connectivity_dead_end, scan_hosts
 
 
@@ -14,7 +19,12 @@ class _Location:
 
 
 def _options(**overrides):
-    values = {"domain": "example.com", "host_timeout": 30, "concurrency": 2}
+    values = {
+        "domain": "example.com",
+        "host_timeout": 30,
+        "concurrency": 2,
+        "connect_jitter": "0",
+    }
     values.update(overrides)
     return ScanOptions(**values)
 
@@ -121,6 +131,61 @@ def test_waiting_hosts_are_named_in_the_log(monkeypatch):
     scan_hosts(["wait.test"], _options(host_timeout=5), on_progress=events.append)
     messages = [event.message for event in events]
     assert any(message.startswith("Still working on wait.test") for message in messages)
+
+
+def test_timeout_keeps_completed_checks_and_grades_them(monkeypatch):
+    from datetime import datetime, timezone
+
+    from ct_cert_scanner.findings import finalize_host
+
+    leaf = CertificateObservation(
+        subject="CN=slow.test",
+        common_name="slow.test",
+        issuer="CN=Test",
+        serial="ab",
+        not_before=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        not_after=datetime(2027, 1, 1, tzinfo=timezone.utc),
+        dns_names=["slow.test"],
+        key="RSA 2048",
+        signature_algorithm="sha256",
+        hostname_match=True,
+        trusted=True,
+        trust_stores=["Mozilla"],
+        validation_error=None,
+        sha1_in_chain=False,
+        legacy_symantec=False,
+        chain_order_valid=True,
+        sct_count=0,
+        ocsp_stapled=False,
+        ev=False,
+        must_staple=False,
+    )
+
+    def group(active, commands, options):
+        hostname = active[0][0]
+        if commands and len(commands) == 1:
+            return {
+                hostname: HostObservation(
+                    hostname=hostname,
+                    port=443,
+                    status="scanned",
+                    certificate=leaf,
+                )
+            }
+        time.sleep(2)
+        return {hostname: _scanned(hostname)}
+
+    _install(monkeypatch, group)
+    results = scan_hosts(["slow.test"], _options(host_timeout=1, concurrency=1))
+    slow = results[0]
+    assert slow.status == "partial"
+    assert slow.certificate is not None
+    assert slow.certificate.key == "RSA 2048"
+    assert any("cipher" in name.lower() or "TLS" in name for name in slow.skipped)
+    report = finalize_host(slow, datetime(2026, 6, 1, tzinfo=timezone.utc), 30)
+    assert report.grade != "N/A"
+    assert report.status == "partial"
+    assert any(item.code == "partial" for item in report.findings)
 
 
 def test_connectivity_dead_end_requires_a_timeout():

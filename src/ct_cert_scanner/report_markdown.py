@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from ct_cert_scanner.models import Assessment
+from ct_cert_scanner.pace import pacing_note
 from ct_cert_scanner.pqc import pqc_label
 
 
@@ -34,6 +35,9 @@ def render_markdown(assessment: Assessment) -> str:
         "- Findings: "
         + ", ".join(f"{findings[name]} {name}" for name in ("critical", "high", "medium", "low"))
     )
+    note = pacing_note(assessment.options)
+    if note:
+        lines.append(f"- Pacing: {note}")
     if assessment.ct_notes:
         lines.append("")
         lines.append("## Notes")
@@ -63,12 +67,17 @@ def render_markdown(assessment: Assessment) -> str:
     lines.append("")
     lines.append("## Hosts")
     lines.append("")
-    if not assessment.hosts:
+    graded = [host for host in assessment.hosts if host.status != "dns_failure"]
+    unresolved = [host for host in assessment.hosts if host.status == "dns_failure"]
+    if not graded:
         lines.append("No hosts were scanned.")
-    for host in assessment.hosts:
-        lines.append(f"### {host.hostname}:{host.port} · grade {host.grade}")
+    for host in graded:
+        marker = " (partial)" if host.status == "partial" else ""
+        lines.append(f"### {host.hostname}:{host.port} · grade {host.grade}{marker}")
         lines.append("")
         lines.append(f"- Status: {host.status.replace('_', ' ')}")
+        if host.skipped:
+            lines.append("- Not finished: " + ", ".join(host.skipped))
         if host.ip_address:
             lines.append(f"- Address: {host.ip_address}")
         if host.error:
@@ -109,6 +118,15 @@ def render_markdown(assessment: Assessment) -> str:
             lines.append("- Findings:")
             for item in visible:
                 lines.append(f"  - **{item.severity}** {item.title}. {item.detail}")
+        lines.append("")
+
+    if unresolved:
+        lines.append("## Not resolvable")
+        lines.append("")
+        lines.append("These names had no address, so they are not part of the grade.")
+        lines.append("")
+        for host in unresolved:
+            lines.append(f"- {host.hostname}: {host.error or 'Name did not resolve'}")
         lines.append("")
 
     if assessment.names:

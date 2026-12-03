@@ -28,8 +28,8 @@ _ROBOT_BAD = {
 
 
 def grade_for(status: str, findings: list[Finding]) -> str:
-    """Letter grade from the worst finding. Hosts that were not scanned are N/A."""
-    if status != "scanned":
+    """Letter grade from the worst finding. Hosts with no TLS data are N/A."""
+    if status not in {"scanned", "partial"}:
         return "N/A"
     rank = {"critical": "F", "high": "D", "medium": "C", "low": "B"}
     chosen = "A"
@@ -64,7 +64,7 @@ def build_findings(obs: HostObservation, now: datetime, expiry_days: int) -> lis
                 obs.error or "The host did not finish within the per-host time limit.",
             )
         ]
-    if obs.status != "scanned":
+    if obs.status not in {"scanned", "partial"}:
         return [
             Finding(
                 "info",
@@ -327,6 +327,17 @@ def build_findings(obs: HostObservation, now: datetime, expiry_days: int) -> lis
     for error in obs.command_errors:
         findings.append(Finding("info", "scan_command", "A TLS check did not finish", error))
 
+    if obs.status == "partial":
+        skipped = ", ".join(obs.skipped) or "remaining checks"
+        findings.append(
+            Finding(
+                "info",
+                "partial",
+                "Scan stopped before every check finished",
+                f"Not finished: {skipped}.",
+            )
+        )
+
     return findings
 
 
@@ -356,6 +367,7 @@ def finalize_host(obs: HostObservation, now: datetime, expiry_days: int) -> Host
         checks=obs.checks.summary_lines(),
         command_errors=list(obs.command_errors),
         pqc=obs.pqc,
+        skipped=list(obs.skipped),
     )
 
 

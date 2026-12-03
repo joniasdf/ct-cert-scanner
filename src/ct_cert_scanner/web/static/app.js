@@ -71,6 +71,8 @@ function formPayload(form) {
     network_timeout: number("network_timeout", 8),
     network_retries: number("network_retries", 0),
     host_timeout: number("host_timeout", 120),
+    connect_jitter: (form.elements.connect_jitter.value || "0.5-10").trim(),
+    per_ip_concurrency: number("per_ip_concurrency", 2),
     exclude_expired: checked("exclude_expired"),
     ct_only: checked("ct_only"),
     full: checked("full"),
@@ -332,6 +334,7 @@ function renderReport(state) {
         el("tbody", { id: "host-body" }),
       ]),
     ]),
+    unresolvedBlock(report),
     el("h2", { text: "Findings" }),
     findingsBlock(report),
     el("h2", { text: "Certificates" }),
@@ -374,6 +377,7 @@ function renderReport(state) {
 function redrawTables(state) {
   const query = state.query;
   const hosts = state.report.hosts
+    .filter((host) => host.status !== "dns_failure")
     .filter((host) => hostMatches(host, state.hostFilter, query))
     .sort((a, b) => compareHost(a, b, state.hostSort));
   const body = document.getElementById("host-body");
@@ -390,7 +394,10 @@ function redrawTables(state) {
       el("td", {}, [
         el("button", { class: "expander", type: "button", text: host.hostname, "data-host": host.hostname }),
       ]),
-      el("td", { class: `grade-${host.grade}`, text: host.grade }),
+      el("td", { class: `grade-${host.grade}` }, [
+        host.grade,
+        host.status === "partial" ? el("span", { class: "pill", text: "partial" }) : null,
+      ]),
       el("td", {}, [pqcBadge(host.pqc)]),
       el("td", { text: cert.common_name || host.status.replaceAll("_", " ") }),
       el("td", { text: cert.not_after ? cert.not_after.slice(0, 10) : "—" }),
@@ -495,6 +502,21 @@ function findingsBlock(report) {
   ]);
 }
 
+function unresolvedBlock(report) {
+  const names = (report.hosts || []).filter((host) => host.status === "dns_failure");
+  if (!names.length) return el("div", {});
+  return el("section", {}, [
+    el("h2", { text: "Not resolvable" }),
+    el("p", {
+      class: "muted",
+      text: "These names had no address, so they are not part of the grade.",
+    }),
+    el("ul", { class: "notes" }, names.map((host) =>
+      el("li", { text: `${host.hostname} — ${host.error || "Name did not resolve"}` }),
+    )),
+  ]);
+}
+
 function notesBlock(report) {
   const block = el("section", {});
   const names = report.names || [];
@@ -511,6 +533,8 @@ function notesBlock(report) {
 function cards(summary, expiryDays) {
   const items = [
     ["Hosts scanned", summary.hosts_scanned],
+    ["Partial", summary.hosts_partial ?? 0],
+    ["Not resolvable", summary.hosts_unresolved ?? 0],
     ["Unreachable", summary.hosts_failed],
     ["Valid CT certs", summary.certificates_valid],
     ["Expired CT certs", summary.certificates_expired],
@@ -527,8 +551,9 @@ function cards(summary, expiryDays) {
 
 function hostMatches(host, filter, query) {
   const cert = host.certificate || {};
-  if (filter === "problems" && !["F", "D", "C"].includes(host.grade) && host.status === "scanned") return false;
-  if (filter === "unreachable" && host.status === "scanned") return false;
+  const reviewed = host.status === "scanned" || host.status === "partial";
+  if (filter === "problems" && !["F", "D", "C"].includes(host.grade) && reviewed) return false;
+  if (filter === "unreachable" && reviewed) return false;
   if (filter === "expiring" && !["expiring", "expired"].includes(cert.attention)) return false;
   if (!query) return true;
   const haystack = [
@@ -639,7 +664,7 @@ function updateLiveHost(event) {
   }
   liveHosts.set(event.hostname, row);
   renderLiveHosts();
-  if (event.result && ["done", "timeout", "error", "dns_failure", "connectivity_error"].includes(event.status)) {
+  if (event.result && ["done", "partial", "timeout", "error", "dns_failure", "connectivity_error"].includes(event.status)) {
     renderPartialHost(row);
   }
 }
